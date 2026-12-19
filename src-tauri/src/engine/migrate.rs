@@ -170,7 +170,7 @@ pub fn migrate(from: &Path, to: &Path, force_copy: bool, on_progress: &dyn Fn(&P
     let moving = names(from)?;
     let created_to = !to.exists();
     fs::create_dir_all(to).map_err(|e| io_err("没法创建新位置", to, e))?;
-    // 出任何问题都把新位置恢复成迁移前的样子：只删我们搬进去的名字（check 保证它们原来不存在），我们建的文件夹再删掉
+    // 只有复制阶段才有完整的源文件可供撤销。改名后的目标可能是唯一副本。
     let undo = || {
         for n in &moving {
             let p = to.join(n);
@@ -187,12 +187,29 @@ pub fn migrate(from: &Path, to: &Path, force_copy: bool, on_progress: &dyn Fn(&P
             // 不在同一个盘：改名做不到，改用复制
             Err(RenameError::CrossDevice) => {}
             Err(RenameError::Failed(e)) => {
-                undo();
+                if created_to {
+                    let _ = fs::remove_dir(to); // 仅删除空目录
+                }
                 return Err(e);
             }
         }
     }
-    copy_all(from, to, on_progress, commit).inspect_err(|_| undo())
+    let mut p = copy_all(from, to, on_progress, commit).inspect_err(|_| undo())?;
+    // 配置已生效。从这里开始只报告残留，绝不撤销新目录或删除新出现的顶层条目。
+    p.stage = Stage::Cleaning;
+    on_progress(&p);
+    let mut leftover = Vec::new();
+    for name in moving {
+        let path = from.join(name);
+        let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        if removed.is_err() {
+            leftover.push(path.display().to_string());
+        }
+    }
+    if fs::remove_dir(from).is_err() && leftover.is_empty() {
+        leftover.push(from.display().to_string());
+    }
+    Ok(Report { moved: true, renamed: false, bytes: p.bytes, files: p.files, leftover })
 }
 
 enum RenameError {
@@ -204,10 +221,16 @@ fn rename_all(from: &Path, to: &Path, on_progress: &dyn Fn(&Progress) -> bool, c
     let entries = top_level(from).map_err(RenameError::Failed)?;
     let total = entries.len() as u64;
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let rollback = |done: &[(PathBuf, PathBuf)]| {
+    let rollback = |done: &[(PathBuf, PathBuf)], cause: Error| {
+        let mut retained = Vec::new();
         for (src, dst) in done.iter().rev() {
-            let _ = fs::rename(dst, src);
+            if src.try_exists().unwrap_or(true) || fs::rename(dst, src).is_err() {
+                retained.push(dst.display().to_string());
+            }
         }
+        RenameError::Failed(if retained.is_empty() { cause } else {
+            Error::Other(format!("{cause}；部分文件无法移回，已保留在：{}", retained.join("、")))
+        })
     };
     for (i, src) in entries.iter().enumerate() {
         let dst = to.join(src.file_name().unwrap_or_default());
@@ -215,21 +238,19 @@ fn rename_all(from: &Path, to: &Path, on_progress: &dyn Fn(&Progress) -> bool, c
             if done.is_empty() && is_cross_device(&e) {
                 return Err(RenameError::CrossDevice);
             }
-            rollback(&done);
-            return Err(RenameError::Failed(io_err("移动失败（文件可能被占用，关掉游戏和杀毒软件的扫描再试）", src, e)));
+            return Err(rollback(&done, io_err("移动失败（文件可能被占用，关掉游戏和杀毒软件的扫描再试）", src, e)));
         }
         done.push((src.clone(), dst));
         on_progress(&Progress { stage: Stage::Moving, bytes: 0, total_bytes: 0, files: i as u64 + 1, total_files: total });
     }
     if let Err(e) = commit() {
-        rollback(&done);
-        return Err(RenameError::Failed(e));
+        return Err(rollback(&done, e));
     }
     let _ = fs::remove_dir(from); // 旧目录现在是空的，能删就删
     Ok(Report { moved: true, renamed: true, bytes: 0, files: total, leftover: Vec::new() })
 }
 
-fn copy_all(from: &Path, to: &Path, on_progress: &dyn Fn(&Progress) -> bool, commit: &dyn Fn() -> Result<()>) -> Result<Report> {
+fn copy_all(from: &Path, to: &Path, on_progress: &dyn Fn(&Progress) -> bool, commit: &dyn Fn() -> Result<()>) -> Result<Progress> {
     let mut p = Progress { stage: Stage::Scanning, bytes: 0, total_bytes: 0, files: 0, total_files: 0 };
     on_progress(&p);
     let (total_files, total_bytes) = scan(from)?;
@@ -270,18 +291,7 @@ fn copy_all(from: &Path, to: &Path, on_progress: &dyn Fn(&Progress) -> bool, com
     }
     commit()?;
 
-    // 到这里新位置已经生效，删旧的；删不掉的列出来
-    p.stage = Stage::Cleaning;
-    on_progress(&p);
-    let mut leftover = Vec::new();
-    for path in top_level(from)? {
-        let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-        if removed.is_err() {
-            leftover.push(path.display().to_string());
-        }
-    }
-    let _ = fs::remove_dir(from);
-    Ok(Report { moved: true, renamed: false, bytes: total_bytes, files: total_files, leftover })
+    Ok(p)
 }
 
 /// 目录的大小和文件数，给界面显示用；读不了的地方按 0 算，不报错
@@ -323,6 +333,38 @@ mod tests {
     }
     fn ok() -> Result<()> {
         Ok(())
+    }
+
+    #[test]
+    fn rollback_conflict_preserves_both_copies() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().join("from");
+        let to = t.path().join("to");
+        fs::create_dir_all(from.join("saves")).unwrap();
+        fs::write(from.join("saves/world"), "original").unwrap();
+        let err = migrate(&from, &to, false, &quiet, &|| {
+            fs::create_dir(from.join("saves"))?;
+            fs::write(from.join("saves/other"), "new")?;
+            Err(Error::Other("commit failed".into()))
+        }).unwrap_err();
+        assert!(err.to_string().contains(&to.join("saves").display().to_string()));
+        assert_eq!(fs::read(to.join("saves/world")).unwrap(), b"original");
+        assert_eq!(fs::read(from.join("saves/other")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_committed_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().join("from");
+        let to = t.path().join("to");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("world"), "original").unwrap();
+        let report = migrate(&from, &to, true, &quiet, &|| {
+            fs::rename(&from, t.path().join("offline"))?;
+            Ok(())
+        }).unwrap();
+        assert!(!report.leftover.is_empty());
+        assert_eq!(fs::read(to.join("world")).unwrap(), b"original");
     }
 
     #[test]
