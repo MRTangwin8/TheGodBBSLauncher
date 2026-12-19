@@ -174,9 +174,9 @@ pub fn restore(game_dir: &Path, file: &str) -> Result<Option<Backup>> {
     let saves = game_dir.join("saves");
     fs::create_dir_all(&saves).map_err(|e| io_err("没法创建 saves 文件夹", &saves, e))?;
 
-    // 先解压到临时文件夹
-    let staging = saves.join(format!(".{world}.restoring"));
-    let _ = fs::remove_dir_all(&staging);
+    // 独占创建本次恢复目录，不接管旧版本留下的 .old / .restoring。
+    let staging = saves.join(format!(".restore-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&staging).map_err(|e| io_err("没法创建恢复目录", &staging, e))?;
     if let Err(e) = extract(&zip_path, &world, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
@@ -192,15 +192,16 @@ pub fn restore(game_dir: &Path, file: &str) -> Result<Option<Backup>> {
             }
         };
         // 旧的先挪开，换上新的以后再删；中途失败就挪回来
-        let old = saves.join(format!(".{world}.old"));
-        let _ = fs::remove_dir_all(&old);
+        let old = saves.join(format!(".previous-{}", uuid::Uuid::new_v4()));
         fs::rename(&target, &old).map_err(|e| {
             let _ = fs::remove_dir_all(&staging);
             io_err("没法替换现在的存档（游戏是不是正开着这个世界？）", &target, e)
         })?;
         if let Err(e) = fs::rename(&staging, &target) {
-            let _ = fs::rename(&old, &target);
             let _ = fs::remove_dir_all(&staging);
+            if let Err(rollback) = fs::rename(&old, &target) {
+                return Err(Error::Other(format!("恢复失败（{e}），原存档无法移回（{rollback}），已保留在 {}", old.display())));
+            }
             return Err(io_err("恢复失败", &target, e));
         }
         let _ = fs::remove_dir_all(&old);
@@ -285,6 +286,19 @@ mod tests {
         assert_eq!(worlds[0].folder, "我的世界_1");
         assert_eq!(worlds[0].size, 1 + 5000 + 1);
         assert!(list(&t.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn restore_preserves_previous_recovery_directories() {
+        let t = tempfile::tempdir().unwrap();
+        let g = t.path();
+        world(g, "test", "current");
+        let b = backup(g, "test").unwrap();
+        world(g, ".test.old", "original");
+        world(g, ".test.restoring", "partial");
+        restore(g, &b.file).unwrap();
+        assert_eq!(fs::read(g.join("saves/.test.old/level.dat")).unwrap(), b"original");
+        assert_eq!(fs::read(g.join("saves/.test.restoring/level.dat")).unwrap(), b"partial");
     }
 
     #[test]
