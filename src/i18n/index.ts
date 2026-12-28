@@ -61,6 +61,12 @@ export function errText(e: unknown): string {
   }
 }
 
+/** 后端错误的 key（如 err.install.trash），用来区分要不要换个做法；没有 key 返回空字符串 */
+export function errKey(e: unknown): string {
+  const m = /^(?:Error: )?\{"i18n":"([\w.]+)"/.exec(e instanceof Error ? e.message : String(e ?? ""));
+  return m?.[1] ?? "";
+}
+
 /** 当前界面语言，组件里拿来格式化日期等 */
 export const locale = computed(() => i18n.global.locale.value as Locale);
 

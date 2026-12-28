@@ -52,6 +52,7 @@ const en: typeof zhCN = {
     collapseShort: "Collapse",
   },
   win: {
+    closeBusy: "Some tasks are still running (download, install, import or move). Closing now will interrupt them.\n\nClose the launcher anyway?",
     minimize: "Minimize",
     maximize: "Maximize",
     restore: "Restore",
@@ -211,6 +212,9 @@ const en: typeof zhCN = {
     filesFailed: "{n} file(s) failed to download: {reason}",
   },
   launch: {
+    killConfirm: "Force-stopping the game gives it no chance to save: progress since the last autosave will be lost. If you can, quit from inside the game instead.\n\nForce-stop it anyway?",
+    offline: "The sign-in server can't be reached, so the game was started offline with your last sign-in. Singleplayer works; servers that verify accounts won't let you in.",
+    shortcutGone: "The version this shortcut points to, “{id}”, no longer exists. It may have been renamed or deleted",
     preparing: "Preparing…",
     downloadingJava: "Downloading Java…",
     completingFiles: "Repairing files {done}/{total}",
@@ -284,6 +288,13 @@ const en: typeof zhCN = {
     more: "Load more ({n} left)",
   },
   versions: {
+    more: "More",
+    repairTip: "Re-check every file of this version and download missing or damaged ones again. Works for loaders and modpacks too",
+    deleteConfirm: "Delete “{id}”? ({size})",
+    deleteWorlds: "⚠ It contains {n} world(s), which will be deleted too.",
+    deleteBackups: "{n} world backup(s) will be deleted as well.",
+    deleteTrash: "It will be moved to the system's Recycle Bin / Trash, so you can restore it from there.",
+    deletePermanent: "{err}\n\nDelete “{id}” permanently instead? Its worlds and mods will be gone for good.",
     renamePrompt: "New name for \"{id}\" (worlds and mods move with it):",
     currentAccount: "Account: {0}",
     gameVersion: "Game version",
@@ -303,6 +314,8 @@ const en: typeof zhCN = {
     empty: "No versions here yet. Install one from {0}.",
   },
   log: {
+    crashNotice: "“{id}” exited unexpectedly",
+    viewReason: "See why",
     killed: "Stopped manually",
     exitOk: "Game exited normally",
     exitOkCode: "The game exited normally (exit code {code}: some mods make the exit code non-zero, but the log shows a normal shutdown, so this can be ignored)",
@@ -582,6 +595,9 @@ const en: typeof zhCN = {
     done: "Let's go",
   },
   settings: {
+    memoryRange: "Maximum memory must be between {min} and {max} MB, or left empty for automatic",
+    feedback: "Report a problem",
+    feedbackHint: "Opens the GitHub issues page in your browser (a GitHub account is required)",
     appearance: "Appearance",
     appearanceHint: "Layout, colors, light/dark and background images are all in {0}.",
     languageHint: "System default: Chinese on Chinese systems, Japanese on Japanese systems, English everywhere else.",
@@ -1047,7 +1063,17 @@ const en: typeof zhCN = {
       download: "Java download failed: {reason}",
       unavailable: "Neither Mojang nor Azul offers Java {major} for this platform ({platform}). Install it manually and select it in Settings",
     },
+    modpack: {
+      partial: "{n} modpack file(s) couldn't be downloaded, e.g. {path}: {reason}. Everything already downloaded was kept; choose “Resume” under Versions to continue",
+    },
+    update: {
+      busy: "Downloads, installs or a game are still running. Updating restarts the launcher, so wait until they finish",
+    },
     install: {
+      localLibs: "A file generated when the loader was installed is missing and can't be repaired. Please reinstall the loader: {path}",
+      versionRunning: "“{id}” is running. Quit the game first",
+      hasDependents: "Other versions still need “{id}”: {list}. Delete those first",
+      trash: "Couldn't move it to the Recycle Bin / Trash: {detail}",
       busy: "{id} is already being installed. Hang on",
       loaderBusy: "This loader is already being installed. Hang on",
       vanillaFailed: "{n} file(s) of vanilla {mc} failed to download: {reason}",
@@ -1063,6 +1089,7 @@ const en: typeof zhCN = {
       needVanilla: "Install vanilla {mc} first",
     },
     auth: {
+      unavailable: "The sign-in server is having problems (HTTP {status}). Try again in a while",
       msLost: "Microsoft sign-in data is missing. Please sign in again",
       msExpired: "Your Microsoft sign-in has expired. Please sign in again",
       msInvalid: "Your Microsoft sign-in is no longer valid. Please sign in again ({code})",

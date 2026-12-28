@@ -89,7 +89,10 @@ pub fn classpath(game: &GameDir, version: &VersionJson, platform: &Platform) -> 
     out
 }
 
-/// 需要解压的 natives jar：旧格式 classifiers + 1.19 起的 `:natives-xxx` 独立库
+/// 需要解压的 natives jar，只有旧格式（1.18 及以前的 `natives` + classifiers）。
+/// 1.19 起的 `:natives-xxx` 独立库和官方启动器一样**不解压**：它们在 classpath 里，由 LWJGL 自己解到临时目录，各版本共用一份。
+/// 我们要是也解压，x64 / x86 / arm64 三套同名文件会互相覆盖、每次启动都重写；就算只解对的那套，
+/// LWJGL 也会改用这份刚生成的文件，正好被杀毒软件扫描占住时游戏直接崩（360 上实测过）
 fn native_jars(game: &GameDir, version: &VersionJson, platform: &Platform) -> Vec<(PathBuf, Vec<String>)> {
     let libs = game.libraries();
     version
@@ -98,14 +101,7 @@ fn native_jars(game: &GameDir, version: &VersionJson, platform: &Platform) -> Ve
         .filter(|l| l.is_allowed(platform))
         .filter_map(|l| {
             let exclude = l.extract.as_ref().map(|e| e.exclude.clone()).unwrap_or_default();
-            if let Some(f) = l.native_artifact(platform) {
-                return Some((join_rel(&libs, &f.path), exclude));
-            }
-            let is_new_native = l.name.split(':').nth(3).is_some_and(|c| c.starts_with("natives-"));
-            if is_new_native {
-                return l.artifact().map(|f| (join_rel(&libs, &f.path), exclude));
-            }
-            None
+            l.native_artifact(platform).map(|f| (join_rel(&libs, &f.path), exclude))
         })
         .collect()
 }
@@ -291,7 +287,6 @@ pub fn build_arguments(
     let features: HashMap<String, bool> = [("has_custom_resolution".to_string(), custom_resolution)].into();
     let mut args: Vec<String> = vec![
         format!("-Xmx{memory_mb}m"),
-        "-XX:+UseG1GC".into(),
         "-XX:-UseAdaptiveSizePolicy".into(),
         "-XX:-OmitStackTraceInFastThrow".into(),
         "-Dfile.encoding=UTF-8".into(),
@@ -302,6 +297,10 @@ pub fn build_arguments(
         "-Dfml.ignoreInvalidMinecraftCertificates=true".into(),
         "-Dfml.ignorePatchDiscrepancies=true".into(),
     ];
+    // 用户自己指定了垃圾回收器就不加默认的：同时开两个，Java 会直接拒绝启动
+    if !extra_jvm.iter().any(|a| a.starts_with("-XX:+Use") && a.ends_with("GC")) {
+        args.insert(1, "-XX:+UseG1GC".into());
+    }
     args.extend(extra_jvm.iter().cloned());
 
     match version.arguments.as_ref().filter(|a| !a.jvm.is_empty()) {
@@ -402,7 +401,10 @@ mod tests {
                         "-Djava.library.path=${natives_directory}", "-cp", "${classpath}"]
             }
         }"#).unwrap();
+        let zgc = build_arguments(&version, &vars(), &mac(), 4096, &["-XX:+UseZGC".into()], &[], false);
+        assert!(!zgc.contains(&"-XX:+UseG1GC".to_string()), "两个 GC 同时开 Java 起不来");
         let args = build_arguments(&version, &vars(), &mac(), 4096, &[], &[], false);
+        assert!(args.contains(&"-XX:+UseG1GC".to_string()));
         assert!(args.contains(&"-Dlog4j.configurationFile=/log.xml".to_string()));
         assert!(!args.contains(&"--width".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "-XstartOnFirstThread").count(), 1);
@@ -416,6 +418,19 @@ mod tests {
         assert!(!is_clean_path(Path::new(r"C:\Users\张三\AppData\Local\Temp")), "中文用户名");
         assert!(!is_clean_path(Path::new(&format!(r"C:\{}", "a".repeat(80)))), "太长");
         assert_eq!(unix_socket_dir(Path::new(r"C:\Users\Steve\AppData\Local\Temp"), Path::new("unused")), None, "正常路径不加参数");
+    }
+
+    #[test]
+    fn only_old_style_natives_are_extracted() {
+        let version: VersionJson = serde_json::from_str(r#"{"id": "x", "libraries": [
+            {"name": "org.lwjgl:lwjgl:3.3.1:natives-windows", "downloads": {"artifact": {"path": "new.jar", "url": "u"}}},
+            {"name": "org.lwjgl:lwjgl:3.3.1:natives-windows-x86", "downloads": {"artifact": {"path": "new-x86.jar", "url": "u"}}},
+            {"name": "org.lwjgl:lwjgl:3.2.2", "natives": {"windows": "natives-windows"}, "extract": {"exclude": ["META-INF/"]},
+             "downloads": {"classifiers": {"natives-windows": {"path": "old.jar", "url": "u"}}}}
+        ]}"#).unwrap();
+        let platform = Platform { os: "windows", arch: "x86_64", os_version: String::new() };
+        let game = GameDir::new("/mc");
+        assert_eq!(native_jars(&game, &version, &platform), [(game.libraries().join("old.jar"), vec!["META-INF/".to_string()])]);
     }
 
     #[test]

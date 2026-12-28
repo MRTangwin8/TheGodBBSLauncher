@@ -110,6 +110,17 @@ fn clean_routes(list: Vec<String>) -> Vec<String> {
 }
 
 impl Buttons {
+    /// 版本改名后，启动它的快捷按钮跟着指向新名字
+    pub fn rename_version(&mut self, old: &str, new: &str) {
+        for b in &mut self.quick {
+            if let QuickAction::Launch { version_id, .. } = &mut b.action {
+                if version_id == old {
+                    *version_id = new.to_string();
+                }
+            }
+        }
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.launch_label = clean_text(&self.launch_label, 12);
         if !STYLES.contains(&self.launch_style.as_str()) {
@@ -174,6 +185,15 @@ mod tests {
 
     fn quick(id: &str, label: &str, action: QuickAction) -> QuickButton {
         QuickButton { id: id.into(), label: label.into(), icon: String::new(), action }
+    }
+
+    #[test]
+    fn renaming_a_version_updates_its_quick_buttons() {
+        let launch = |v: &str| QuickAction::Launch { version_id: v.into(), server: None };
+        let mut b = Buttons { quick: vec![quick("a", "一", launch("旧名")), quick("b", "二", launch("别的"))], ..Default::default() };
+        b.rename_version("旧名", "新名");
+        assert_eq!(b.quick[0].action, launch("新名"));
+        assert_eq!(b.quick[1].action, launch("别的"));
     }
 
     #[test]

@@ -36,18 +36,12 @@ pub struct AccountList {
 
 impl AccountStore {
     pub fn load(path: PathBuf, vault: Vault) -> Self {
-        let data = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let data = crate::engine::fsutil::read_json(&path).unwrap_or_default();
         Self { path, vault, data }
     }
 
     fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.path, serde_json::to_string_pretty(&self.data)?)?;
+        crate::engine::fsutil::write_atomic(&self.path, serde_json::to_string_pretty(&self.data)?)?;
         Ok(())
     }
 

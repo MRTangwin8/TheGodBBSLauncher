@@ -88,25 +88,38 @@ pub struct ProbeResult {
 
 /// 同时从两个源拉一次版本清单，看谁快
 pub async fn probe(client: &reqwest::Client) -> Vec<ProbeResult> {
-    let timed = |source: Source| async move {
-        let url = match source {
-            Source::Official => MANIFEST_URL.to_string(),
-            Source::Bmclapi => to_mirror(MANIFEST_URL).expect("清单地址一定有镜像"),
-        };
-        let start = Instant::now();
-        let ok = async {
-            let resp = client.get(&url).timeout(Duration::from_secs(8)).send().await?;
-            resp.error_for_status()?.bytes().await
-        }
-        .await
-        .is_ok();
-        ProbeResult {
-            source,
-            millis: ok.then(|| start.elapsed().as_millis() as u64),
-        }
-    };
-    let (a, b) = tokio::join!(timed(Source::Official), timed(Source::Bmclapi));
+    let (a, b) = tokio::join!(probe_one(client, Source::Official), probe_one(client, Source::Bmclapi));
     vec![a, b]
+}
+
+async fn probe_one(client: &reqwest::Client, source: Source) -> ProbeResult {
+    let url = match source {
+        Source::Official => MANIFEST_URL.to_string(),
+        Source::Bmclapi => to_mirror(MANIFEST_URL).expect("清单地址一定有镜像"),
+    };
+    let start = Instant::now();
+    let ok = async {
+        let resp = client.get(&url).timeout(Duration::from_secs(8)).send().await?;
+        resp.error_for_status()?.bytes().await
+    }
+    .await
+    .is_ok();
+    ProbeResult { source, millis: ok.then(|| start.elapsed().as_millis() as u64) }
+}
+
+/// 自动选源：谁先成功用谁，不用等另一个超时（官方源连不上时要干等 8 秒）；都连不上返回 None
+pub async fn first_reachable(client: &reqwest::Client) -> Option<Source> {
+    let (official, mirror) = (probe_one(client, Source::Official), probe_one(client, Source::Bmclapi));
+    tokio::pin!(official, mirror);
+    let (first, other) = tokio::select! {
+        r = &mut official => (r, None),
+        r = &mut mirror => (r, Some(())),
+    };
+    if first.millis.is_some() {
+        return Some(first.source);
+    }
+    let second = if other.is_none() { mirror.await } else { official.await };
+    second.millis.map(|_| second.source)
 }
 
 /// 测速结果里最快的源；都失败时用 BMCLAPI（国内更可能连得上）

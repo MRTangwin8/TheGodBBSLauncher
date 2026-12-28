@@ -58,12 +58,16 @@ export const useVersionsStore = defineStore("versions", () => {
     installed.value = await api.listInstalledVersions();
   }
 
-  async function install(versionId: string) {
+  const install = (versionId: string) => runInstall(versionId, api.installVersion);
+  /** 补全 / 继续安装任意已安装的版本 */
+  const repair = (versionId: string) => runInstall(versionId, api.repairVersion);
+
+  async function runInstall(versionId: string, task: (id: string) => Promise<DownloadReport>) {
     if (jobs[versionId]?.status === "running") return;
     jobs[versionId] = { versionId, kind: "install", floor: ++floorCounter, stage: "versionJson", progress: null, status: "running", cancellable: true };
     const job = jobs[versionId];
     try {
-      job.report = await api.installVersion(versionId);
+      job.report = await task(versionId);
       job.status = job.report.failed.length ? "failed" : "done";
       if (job.report.failed.length) job.error = t("progress.filesFailed", { n: job.report.failed.length, reason: job.report.failed[0].reason });
     } catch (e) {
@@ -130,5 +134,5 @@ export const useVersionsStore = defineStore("versions", () => {
     return jobs[versionId];
   }
 
-  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob };
+  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, repair, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob };
 });

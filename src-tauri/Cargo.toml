@@ -37,6 +37,8 @@ tar = "0.4"
 # 服务器列表查 SRV 记录（_minecraft._tcp），和游戏一样用系统的 DNS 设置
 hickory-resolver = { version = "0.24", default-features = false, features = ["tokio-runtime", "system-config"] }
 uuid = { version = "1", features = ["v4"] }
+# 删除版本时移到系统回收站，删错了还能找回来
+trash = "5"
 md-5 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"

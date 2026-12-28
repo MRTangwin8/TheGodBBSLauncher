@@ -3,6 +3,7 @@ import { useLauncher } from "../../composables/useLauncher";
 import { kindLabel as accountKind } from "../../stores/accounts";
 import { formatDuration, loaderLabel } from "../../utils";
 import { useButtons } from "../../buttons";
+import { confirmKill } from "../../composables/killGame";
 import QuickButtons from "./QuickButtons.vue";
 import { errText } from "../../i18n";
 
@@ -36,7 +37,7 @@ const { selected, byRecent, current, runningRun, launchingThis, launchStage, lau
 
       <template v-if="runningRun">
         <button class="btn go running" @click="router.push('/log')">{{ $t("shell.gameRunning") }}</button>
-        <a class="stop" @click="game.kill(runningRun.runId)">{{ $t("quickLaunch.stop") }}</a>
+        <a class="stop" @click="confirmKill(runningRun.runId)">{{ $t("quickLaunch.stop") }}</a>
       </template>
       <button v-else class="btn primary go" :class="launchClass" :style="launchStyle" :disabled="!!game.launching" @click="launch()">
         {{ launchingThis ? launchStage : accounts.selected ? `▶ ${launchLabel}` : $t("quickLaunch.addAccount") }}

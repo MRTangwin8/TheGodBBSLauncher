@@ -93,10 +93,13 @@ pub struct LaunchResult {
     pub run_id: String,
     pub version_id: String,
     pub player: String,
+    /// 登录服务器连不上，用上次的登录信息离线启动的：单人能玩，正版 / 外置服务器进不去
+    pub offline: bool,
 }
 
-/// 取当前账号的启动身份，必要时刷新令牌。外置登录额外返回 (API 根地址)
-async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>)> {
+/// 取当前账号的启动身份，必要时刷新令牌。返回 (身份, 外置登录的 API 根地址, 是不是离线)。
+/// 连不上登录服务器时用上次的登录信息继续（只能玩单人）；明确说登录失效了的才报错
+async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>, bool)> {
     let (account, secret) = {
         let store = state.accounts.lock().await;
         let acc = store.selected().cloned().ok_or_else(|| Error::coded("launch.noAccount", &[], "还没有账号，先去「个人空间」添加一个吧"))?;
@@ -114,36 +117,51 @@ async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>)> {
                 xuid: "0".into(),
             },
             None,
+            false,
         )),
         AccountKind::Microsoft => {
+            let mut offline = false;
             let mut secret = secret.ok_or_else(|| Error::coded("auth.msLost", &[], "正版登录信息丢失，请重新登录"))?;
             let mut account = account;
             if secret.is_expired() {
                 let refresh = secret.refresh_token.clone().ok_or_else(|| Error::coded("auth.msExpired", &[], "正版登录已过期，请重新登录"))?;
-                let session = microsoft::refresh(&state.client, &refresh).await?;
-                account.name = session.name;
-                account.uuid = session.uuid;
-                secret = session.secret;
-                state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
+                match microsoft::refresh(&state.client, &refresh).await {
+                    Ok(session) => {
+                        account.name = session.name;
+                        account.uuid = session.uuid;
+                        secret = session.secret;
+                        state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
+                    }
+                    Err(e) if e.is_transient() => offline = true,
+                    Err(e) => return Err(e),
+                }
             }
             Ok((
                 LaunchAuth { name: account.name, uuid: account.uuid, access_token: secret.access_token, user_type: "msa", xuid: "0".into() },
                 None,
+                offline,
             ))
         }
         AccountKind::Yggdrasil => {
             let api = account.server.clone().ok_or_else(|| Error::coded("auth.yggNoServer", &[], "外置登录缺少服务器地址"))?;
             let mut secret = secret.ok_or_else(|| Error::coded("auth.yggLost", &[], "外置登录信息丢失，请重新登录"))?;
             let mut account = account;
-            if let Some(session) = yggdrasil::ensure_valid(&state.client, &api, &secret).await? {
-                account.name = session.name;
-                account.uuid = session.uuid;
-                secret = session.secret;
-                state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
+            let mut offline = false;
+            match yggdrasil::ensure_valid(&state.client, &api, &secret).await {
+                Ok(Some(session)) => {
+                    account.name = session.name;
+                    account.uuid = session.uuid;
+                    secret = session.secret;
+                    state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
+                }
+                Ok(None) => {}
+                Err(e) if e.is_transient() => offline = true,
+                Err(e) => return Err(e),
             }
             Ok((
                 LaunchAuth { name: account.name, uuid: account.uuid, access_token: secret.access_token, user_type: "mojang", xuid: "0".into() },
                 Some(api),
+                offline,
             ))
         }
     }
@@ -179,7 +197,7 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
         })
     };
 
-    let (auth, ygg_api) = launch_auth(state).await?;
+    let (mut auth, ygg_api, offline) = launch_auth(state).await?;
     // 记住上次启动的版本，首页默认选它
     {
         let mut s = state.settings.write().await;
@@ -215,10 +233,10 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
         ));
     }
     // 启动前的补全把整条继承链的文件都下齐了，之前没装完的标记可以去掉
-    install::mark_complete(&game, &version_id);
-    if let Ok(base) = crate::engine::meta::version::base_minecraft_version(&game.versions(), &version_id).await {
-        install::mark_complete(&game, &base);
-    }
+    install::mark_chain_complete(&game, &version_id).await;
+    // 整合包上次没下完的模组接着下
+    let pack_downloader = Downloader::new(state.client.clone(), downloader.primary, settings.concurrency).with_curseforge_key(Some(&settings.curseforge_api_key));
+    crate::engine::modpack::pending::resume(&pack_downloader, &game.versions().join(&version_id), reporter(Stage::Files)).await?;
 
     // 单版本设置：专用 Java / 内存、强制隔离、最少内存、追加参数
     let inst = instance::load(&game, &version.id);
@@ -231,9 +249,18 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
 
     let agent = match ygg_api {
         Some(api) => {
-            let jar = yggdrasil::ensure_injector(&downloader, &state.client, &state.runtime_dir()).await?;
-            let info = yggdrasil::resolve_server(&state.client, &api).await?;
-            Some(Agent { jar, api_root: info.api_root, metadata: info.metadata })
+            let jar = yggdrasil::ensure_injector(&downloader, &state.client, &state.runtime_dir()).await;
+            let cache = state.data_dir.join("cache").join("yggdrasil");
+            match (jar, yggdrasil::server_for_launch(&state.client, &cache, &api, offline).await?) {
+                (Ok(jar), Some(info)) => Some(Agent { jar, api_root: info.api_root, metadata: info.metadata }),
+                (Err(e), _) if !offline => return Err(e),
+                // 离线又缺 authlib-injector 或服务器信息：不带它启动，单人照样能玩。
+                // 这时游戏会去找 Mojang 验证，不能把皮肤站的令牌交出去
+                _ => {
+                    auth.access_token = auth.uuid.clone();
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -321,7 +348,7 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
     };
     tokio::spawn(wait_exit(app.clone(), exit, child, kill_rx));
 
-    Ok(LaunchResult { run_id, version_id, player: auth.name })
+    Ok(LaunchResult { run_id, version_id, player: auth.name, offline })
 }
 
 fn boxed<R: AsyncRead + Send + Unpin + 'static>(r: R) -> Box<dyn AsyncRead + Send + Unpin> {

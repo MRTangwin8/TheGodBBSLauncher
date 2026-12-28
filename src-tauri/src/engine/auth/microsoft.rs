@@ -88,18 +88,41 @@ pub async fn poll_device_code(client: &reqwest::Client, dc: &DeviceCode, cancel:
                 ("device_code", &dc.device_code),
             ])
             .send()
-            .await?;
+            .await;
+        // 网络抖一下、微软那边临时出错都接着等，验证码过期前用户随时可能授权完成
+        let Ok(resp) = resp else { continue };
+        if Error::auth_unavailable(resp.status().as_u16()).is_some() {
+            continue;
+        }
         if resp.status().is_success() {
             let token: MsToken = resp.json().await?;
-            return login_minecraft(client, &token).await;
+            return finish_login(client, &token, cancel).await;
         }
-        let err: OAuthError = resp.json().await?;
+        let Ok(err) = resp.json::<OAuthError>().await else { continue };
         match err.error.as_str() {
             "authorization_pending" => {}
             "slow_down" => interval += 5,
             "authorization_declined" => return Err(Error::coded("auth.declined", &[], "你在浏览器里拒绝了授权")),
             "expired_token" => return Err(Error::coded("auth.codeExpired", &[], "验证码已过期，请重新登录")),
             _ => return Err(oauth_error(err)),
+        }
+    }
+}
+
+/// 授权已经完成，后面几步遇到网络问题重试几次，别让用户从头再来
+async fn finish_login(client: &reqwest::Client, token: &MsToken, cancel: &AtomicBool) -> Result<McSession> {
+    let mut tries = 0;
+    loop {
+        let r = login_minecraft(client, token).await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::coded("auth.cancelled", &[], "已取消登录"));
+        }
+        match r {
+            Err(e) if e.is_transient() && tries < 3 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(2 * tries)).await;
+            }
+            r => return r,
         }
     }
 }
@@ -116,6 +139,9 @@ pub async fn refresh(client: &reqwest::Client, refresh_token: &str) -> Result<Mc
         ])
         .send()
         .await?;
+    if let Some(e) = Error::auth_unavailable(resp.status().as_u16()) {
+        return Err(e);
+    }
     if !resp.status().is_success() {
         let code = resp.json::<OAuthError>().await.map(|e| e.error).unwrap_or_default();
         return Err(Error::coded("auth.msInvalid", &[("code", &code)], format!("正版登录已失效，请重新登录（{code}）")));
@@ -130,6 +156,9 @@ pub async fn refresh(client: &reqwest::Client, refresh_token: &str) -> Result<Mc
 async fn post_json(client: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value)> {
     let resp = client.post(url).header("Accept", "application/json").json(&body).send().await?;
     let status = resp.status().as_u16();
+    if let Some(e) = Error::auth_unavailable(status) {
+        return Err(e);
+    }
     let text = resp.text().await?;
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
@@ -199,6 +228,9 @@ async fn login_minecraft(client: &reqwest::Client, ms: &MsToken) -> Result<McSes
         .await?;
     if resp.status().as_u16() == 404 {
         return Err(Error::coded("auth.noGame", &[], "这个微软账号没有购买 Minecraft Java 版（或还没创建游戏档案）"));
+    }
+    if let Some(e) = Error::auth_unavailable(resp.status().as_u16()) {
+        return Err(e);
     }
     if !resp.status().is_success() {
         let status = resp.status().as_u16();

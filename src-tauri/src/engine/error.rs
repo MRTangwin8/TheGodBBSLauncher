@@ -37,6 +37,22 @@ impl Error {
         Error::Coded { key, args: args.iter().map(|(k, v)| (*k, v.to_string())).collect(), text: text.into() }
     }
 
+    /// 网络或对方服务器暂时有问题（不是账号、参数本身的错），过一会儿可能就好了
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Http(_) => true,
+            Error::BadStatus { status, .. } => *status >= 500 || *status == 429,
+            Error::Coded { key, .. } => *key == "auth.unavailable",
+            _ => false,
+        }
+    }
+
+    /// 登录服务器返回了 5xx / 429：服务器的问题，不能说成「登录已失效」
+    pub fn auth_unavailable(status: u16) -> Option<Self> {
+        (status >= 500 || status == 429)
+            .then(|| Error::coded("auth.unavailable", &[("status", &status)], format!("登录服务器暂时出了问题（HTTP {status}），过一会儿再试")))
+    }
+
     /// 发给前端的形式：(key, 参数)。没有 key 的错误返回 None，前端直接显示中文
     fn i18n(&self) -> Option<(&'static str, Vec<(&'static str, String)>)> {
         Some(match self {

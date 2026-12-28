@@ -1,6 +1,7 @@
 //! 整合包：导入 / 导出 Modrinth（.mrpack）、CurseForge（manifest.json）、MCBBS（mcbbs.packmeta）三种格式。
 
 pub mod export;
+pub mod pending;
 
 use std::collections::HashMap;
 use std::io::Read;

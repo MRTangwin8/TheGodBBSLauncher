@@ -6,6 +6,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { JavaInstall, MemoryInfo, ProbeResult, RulesInfo, Settings } from "../api/types";
 import { useSettingsStore } from "../stores/settings";
 import { useVersionsStore } from "../stores/versions";
+import { mergeForm } from "../form-merge";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { checkForUpdate } from "../update";
 import GameDirDialog from "../components/GameDirDialog.vue";
 import type { GameDirInfo } from "../api/types";
@@ -24,7 +26,16 @@ const javas = ref<JavaInstall[]>([]);
 const scanning = ref(false);
 const memory = ref<MemoryInfo | null>(null);
 
-watch(() => store.settings, (s) => (form.value = s ? { ...s } : null), { immediate: true });
+// 切语言、点开关会立刻保存一次设置，这时表单里填了一半的内容不能丢（见 mergeForm）
+let formBase: Settings | null = null;
+watch(
+  () => store.settings,
+  (s) => {
+    form.value = !s ? null : form.value && formBase ? mergeForm(form.value, formBase, s) : { ...s };
+    formBase = s && { ...s };
+  },
+  { immediate: true },
+);
 
 const dirInfo = ref<GameDirInfo | null>(null);
 const dirDialog = ref(false);
@@ -104,17 +115,42 @@ function optNumber(v: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
 }
 
+async function pickJava() {
+  if (!inTauri) {
+    message.value = { ok: false, text: t("gameDir.previewOnly") };
+    return;
+  }
+  const chosen = await open({ multiple: false, directory: false, title: t("instance.pickJava") });
+  if (typeof chosen === "string" && form.value) form.value.javaPath = chosen;
+}
+
+const FEEDBACK_URL = "https://github.com/MRTangwin8/TheGodBBSLauncher/issues";
+async function openFeedback() {
+  if (inTauri) await openUrl(FEEDBACK_URL);
+  else window.open(FEEDBACK_URL, "_blank", "noopener,noreferrer");
+}
+
+// 和后端 instance::MEMORY_RANGE 一致
+const MEMORY_MIN = 512;
+const MEMORY_MAX = 262144;
+
 async function save() {
   if (!form.value) return;
+  const mb = optNumber(form.value.memoryMb);
+  if (mb !== null && (mb < MEMORY_MIN || mb > MEMORY_MAX)) {
+    message.value = { ok: false, text: t("settings.memoryRange", { min: MEMORY_MIN, max: MEMORY_MAX }) };
+    return;
+  }
   try {
     await store.save({
       ...form.value,
       concurrency: Math.min(256, Math.max(1, Number(form.value.concurrency) || 8)),
       javaPath: form.value.javaPath || null,
-      memoryMb: optNumber(form.value.memoryMb),
+      memoryMb: mb,
       windowWidth: optNumber(form.value.windowWidth),
       windowHeight: optNumber(form.value.windowHeight),
     });
+    if (store.settings) form.value = { ...store.settings };
     message.value = { ok: true, text: t("settings.saved") };
     versions.loadInstalled();
   } catch (e) {
@@ -269,6 +305,7 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
               {{ form.javaPath }}
             </option>
           </select>
+          <button class="btn" @click="pickJava">{{ $t("common.browse") }}</button>
           <button class="btn" :disabled="scanning" @click="scanJava(true)">{{ scanning ? $t("settings.scanning") : $t("settings.rescan") }}</button>
           <div class="muted hint">{{ $t("settings.javaFound", { n: javas.length }) }}</div>
         </div>
@@ -364,6 +401,10 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
         <a v-if="store.settings?.dismissedAnnouncements?.length" @click="restoreAnnouncements()">{{ $t("settings.restoreNotice") }}</a>
         <span v-if="announcementsNote" :class="announcementsNote.ok ? 'ok' : 'error-text'">{{ announcementsNote.text }}</span>
       </div>
+      <div class="update-row">
+        <button class="btn small" @click="openFeedback">{{ $t("settings.feedback") }}</button>
+        <span class="muted hint-inline">{{ $t("settings.feedbackHint") }}</span>
+      </div>
       <p v-if="isStore" class="muted hint">{{ $t("settings.privacyStore") }}</p>
       <p v-else class="muted hint">{{ $t("settings.privacy") }}</p>
     </div>
@@ -390,6 +431,7 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
 .check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .mono { font-family: var(--font-pixel); }
 .update-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 10px 0 4px; }
+.hint-inline { font-size: 12px; }
 .rules-info { margin: 0 0 6px; }
 .field label.check { width: auto; flex-shrink: 1; text-align: left; padding-top: 0; color: var(--text); }
 </style>

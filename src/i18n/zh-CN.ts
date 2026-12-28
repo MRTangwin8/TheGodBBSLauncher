@@ -51,6 +51,7 @@ export default {
     collapseShort: "收起",
   },
   win: {
+    closeBusy: "还有任务没做完（下载、安装、导入或迁移），现在关闭会中断它们。\n\n确定要关闭启动器吗？",
     minimize: "最小化",
     maximize: "最大化",
     restore: "还原",
@@ -210,6 +211,9 @@ export default {
     filesFailed: "{n} 个文件下载失败：{reason}",
   },
   launch: {
+    killConfirm: "强制结束游戏时来不及存档，上次自动保存之后的进度会丢。能操作的话，最好在游戏里正常退出。\n\n确定要强制结束吗？",
+    offline: "登录服务器暂时连不上，这次用上次的登录信息离线启动：可以玩单人，需要验证账号的服务器进不去。",
+    shortcutGone: "快捷方式指向的版本「{id}」已经不在了，可能改了名或者删掉了",
     preparing: "正在准备…",
     downloadingJava: "正在下载 Java…",
     completingFiles: "补全文件 {done}/{total}",
@@ -283,6 +287,13 @@ export default {
     more: "加载更多（还有 {n} 帖）",
   },
   versions: {
+    more: "更多",
+    repairTip: "重新校验这个版本的全部文件，缺的、坏的重新下载，加载器和整合包也可以",
+    deleteConfirm: "要删除「{id}」吗？（占用 {size}）",
+    deleteWorlds: "⚠ 里面有 {n} 个存档，会一起删掉。",
+    deleteBackups: "还有 {n} 个存档备份，也会一起删掉。",
+    deleteTrash: "会移到系统回收站，删错了可以从那里还原。",
+    deletePermanent: "{err}\n\n要直接彻底删除「{id}」吗？里面的存档、模组会一起删掉，无法恢复。",
     renamePrompt: "给「{id}」起个新名字（存档、模组会一起搬过去）：",
     currentAccount: "当前账号：{0}",
     gameVersion: "游戏版本",
@@ -302,6 +313,8 @@ export default {
     empty: "本版块暂无主题，去 {0} 安装一个吧",
   },
   log: {
+    crashNotice: "「{id}」异常退出了",
+    viewReason: "看看原因",
     killed: "已手动结束",
     exitOk: "游戏已正常退出",
     exitOkCode: "游戏已正常退出（退出码 {code}：有些模组会让退出码不是 0，日志显示游戏是正常关闭的，不用管）",
@@ -581,6 +594,9 @@ export default {
     done: "开始使用",
   },
   settings: {
+    memoryRange: "最大内存要在 {min} ~ {max} MB 之间，或者留空自动分配",
+    feedback: "反馈问题",
+    feedbackHint: "在浏览器里打开 GitHub 的问题反馈页（需要 GitHub 账号）",
     appearance: "外观",
     appearanceHint: "布局、配色、深浅色和背景图都在 {0} 里切换。",
     languageHint: "跟随系统时：中文系统显示中文，日语系统显示日文，其他一律显示英文。",
@@ -1046,7 +1062,17 @@ export default {
       download: "Java 下载失败：{reason}",
       unavailable: "官方和 Azul 都没有这个平台（{platform}）的 Java {major}，请手动安装后在设置里选择",
     },
+    modpack: {
+      partial: "整合包还有 {n} 个文件没下好，例如 {path}：{reason}。已经下好的都保留着，去「版本管理」点「继续安装」接着下",
+    },
+    update: {
+      busy: "还有下载、安装任务或游戏在进行。更新要重启启动器，等它们结束再更新",
+    },
     install: {
+      localLibs: "缺少加载器安装时生成的文件，补全不了，请重新安装这个加载器：{path}",
+      versionRunning: "「{id}」正在运行，先退出游戏",
+      hasDependents: "还有版本要用到「{id}」：{list}。先删掉它们再删这个",
+      trash: "没法移到回收站：{detail}",
       busy: "{id} 已经在安装了，别急",
       loaderBusy: "这个加载器已经在安装了，别急",
       vanillaFailed: "原版 {mc} 有 {n} 个文件下载失败：{reason}",
@@ -1062,6 +1088,7 @@ export default {
       needVanilla: "请先安装原版 {mc}",
     },
     auth: {
+      unavailable: "登录服务器暂时出了问题（HTTP {status}），过一会儿再试",
       msLost: "正版登录信息丢失，请重新登录",
       msExpired: "正版登录已过期，请重新登录",
       msInvalid: "正版登录已失效，请重新登录（{code}）",

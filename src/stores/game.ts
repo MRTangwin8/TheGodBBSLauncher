@@ -19,6 +19,8 @@ export interface GameRun {
   /** 正常退出（见 GameExit.normal） */
   normal: boolean;
   analysis: CrashAnalysis | null;
+  /** 登录服务器连不上，离线启动的 */
+  offline: boolean;
 }
 
 /** 每个进程最多保留的日志行数 */
@@ -29,6 +31,8 @@ export const useGameStore = defineStore("game", () => {
   const current = ref<string | null>(null);
   const launching = ref<string | null>(null);
   const error = ref<string | null>(null);
+  /** 刚崩溃、用户还没看过分析的那次运行（CrashNotice 用） */
+  const crashed = ref<string | null>(null);
 
   const runList = computed(() => Object.values(runs).sort((a, b) => b.startedAt - a.startedAt));
   const running = computed(() => runList.value.filter((r) => r.status === "running"));
@@ -53,6 +57,9 @@ export const useGameStore = defineStore("game", () => {
     run.killed = event.killed;
     run.normal = event.normal ?? event.code === 0;
     run.analysis = event.analysis;
+    if (!run.normal && !run.killed) crashed.value = run.runId;
+    // 游玩时长、最近玩过的顺序变了，首页和版本列表跟着更新
+    useVersionsStore().loadInstalled().catch(() => {});
   }
 
   onGameLog(({ runId, lines }) => {
@@ -87,6 +94,7 @@ export const useGameStore = defineStore("game", () => {
       const r = await api.launchGame(versionId, server);
       runs[r.runId] = {
         ...r,
+        offline: r.offline ?? false,
         startedAt: Date.now(),
         lines: early[r.runId] ?? [],
         dropped: 0,
@@ -103,7 +111,8 @@ export const useGameStore = defineStore("game", () => {
       versions.dismiss(job.versionId);
       return true;
     } catch (e) {
-      error.value = String(e);
+      // 用户自己取消的不算启动失败，不用红字报错
+      if (!job.cancelling) error.value = String(e);
       job.status = "failed";
       job.error = String(e);
       return false;
@@ -120,8 +129,9 @@ export const useGameStore = defineStore("game", () => {
 
   function clear(runId: string) {
     delete runs[runId];
+    if (crashed.value === runId) crashed.value = null;
     if (current.value === runId) current.value = runList.value[0]?.runId ?? null;
   }
 
-  return { runs, runList, running, current, launching, error, launch, kill, clear };
+  return { runs, runList, running, current, launching, error, crashed, launch, kill, clear };
 });

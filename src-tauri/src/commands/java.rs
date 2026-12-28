@@ -19,7 +19,7 @@ pub async fn cached_javas(state: &AppState, force: bool) -> Vec<JavaInstall> {
     cache.clone().unwrap_or_default()
 }
 
-/// 按版本的 javaVersion 挑本机 Java，没有合适的就下载 Mojang 官方 runtime
+/// 按版本的 javaVersion 挑本机 Java，没有正好的就下载 Mojang 官方 runtime；下载不了（比如断网）时才将就用更高的版本
 pub async fn ensure_java(
     state: &AppState,
     version: &VersionJson,
@@ -28,7 +28,8 @@ pub async fn ensure_java(
 ) -> Result<PathBuf> {
     let platform = Platform::current();
     let major = version.java_version.as_ref().map(|j| j.major_version).unwrap_or(8);
-    if let Some(j) = java::pick(&cached_javas(state, false).await, major, &platform) {
+    let javas = cached_javas(state, false).await;
+    if let Some(j) = java::pick_exact(&javas, major, &platform) {
         return Ok(j.path.clone());
     }
     let component = version
@@ -36,9 +37,16 @@ pub async fn ensure_java(
         .as_ref()
         .and_then(|j| j.component.clone())
         .unwrap_or_else(|| "jre-legacy".into());
-    let path = java::install_runtime(downloader, &state.client, &state.runtime_dir(), major, &component, &platform, on_progress).await?;
-    *state.java_cache.lock().await = None;
-    Ok(path)
+    match java::install_runtime(downloader, &state.client, &state.runtime_dir(), major, &component, &platform, on_progress).await {
+        Ok(path) => {
+            *state.java_cache.lock().await = None;
+            Ok(path)
+        }
+        Err(e) => {
+            crate::engine::cancel::check()?;
+            java::pick(&javas, major, &platform).map(|j| j.path.clone()).ok_or(e)
+        }
+    }
 }
 
 #[tauri::command]

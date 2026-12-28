@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, inTauri, onUpdateProgress } from "../api";
 import type { UpdateInfo, UpdateProgress } from "../api/types";
 import { useGameStore } from "../stores/game";
+import { useVersionsStore } from "../stores/versions";
 import { formatBytes, formatDate } from "../utils";
 import { errText, t } from "../i18n";
 
@@ -12,6 +13,7 @@ import { errText, t } from "../i18n";
 const props = defineProps<{ info: UpdateInfo }>();
 const emit = defineEmits<{ close: []; skip: [version: string] }>();
 const game = useGameStore();
+const versions = useVersionsStore();
 
 const installing = ref(false);
 const progress = ref<UpdateProgress | null>(null);
@@ -30,6 +32,10 @@ async function install() {
   if (!props.info.latest) return;
   if (game.running.length) {
     error.value = t("update.gameRunning");
+    return;
+  }
+  if (versions.running.length) {
+    error.value = t("err.update.busy");
     return;
   }
   error.value = "";

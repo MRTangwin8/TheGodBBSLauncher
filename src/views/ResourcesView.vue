@@ -118,8 +118,11 @@ async function refresh() {
   else if (tab.value === "installed") await loadLocal();
 }
 
+// 连着换条件时，先发的请求可能后回来：只认最后一次的结果
+let searchSeq = 0;
 async function search() {
   if (tab.value !== "browse") return;
+  const seq = ++searchSeq;
   searching.value = true;
   error.value = null;
   try {
@@ -132,14 +135,16 @@ async function search() {
       offset: offset.value,
       limit: PAGE,
     };
-    page.value = source.value === "klpbbs"
+    const got = source.value === "klpbbs"
       ? await api.klpbbsSearch(searchQuery)
       : await api.resourceSearch(source.value, searchQuery);
+    if (seq === searchSeq) page.value = got;
   } catch (e) {
+    if (seq !== searchSeq) return;
     error.value = errText(e);
     page.value = null;
   } finally {
-    searching.value = false;
+    if (seq === searchSeq) searching.value = false;
   }
 }
 

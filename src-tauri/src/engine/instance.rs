@@ -47,16 +47,12 @@ pub fn load(game: &GameDir, id: &str) -> InstanceConfig {
 }
 
 fn load_from(dir: &Path) -> InstanceConfig {
-    std::fs::read_to_string(dir.join(FILE_NAME))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::engine::fsutil::read_json(&dir.join(FILE_NAME)).unwrap_or_default()
 }
 
 pub fn save(game: &GameDir, id: &str, config: &InstanceConfig) -> Result<()> {
     let dir = game.versions().join(id);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(FILE_NAME), serde_json::to_string_pretty(config)?)?;
+    crate::engine::fsutil::write_atomic(&dir.join(FILE_NAME), serde_json::to_string_pretty(config)?)?;
     Ok(())
 }
 

@@ -47,6 +47,10 @@ const ygg = ref({ server: "", username: "", password: "" });
 const device = ref<DeviceCode | null>(null);
 const copied = ref(false);
 const addedName = ref("");
+// 微软登录要等浏览器授权，和另外两种分开记"忙"：等的时候随时能取消、换登录方式、上一步或跳过
+const msBusy = ref(false);
+/** 每次开始登录加一；取消或重新开始后，旧的那次结果直接丢掉 */
+let msAttempt = 0;
 
 async function run(task: () => Promise<{ name: string }>) {
   busy.value = true;
@@ -55,22 +59,46 @@ async function run(task: () => Promise<{ name: string }>) {
     const a = await task();
     addedName.value = a.name;
     step.value = 3;
+    cancelMicrosoft();
   } catch (e) {
     message.value = { ok: false, text: errText(e) };
   } finally {
-    device.value = null;
     busy.value = false;
   }
 }
 
-const startMicrosoft = () =>
-  run(async () => {
-    copied.value = false;
-    device.value = await api.microsoftLoginStart();
+async function startMicrosoft() {
+  const attempt = ++msAttempt;
+  msBusy.value = true;
+  message.value = null;
+  copied.value = false;
+  try {
+    const dc = await api.microsoftLoginStart();
+    if (attempt !== msAttempt) return;
+    device.value = dc;
     const a = await api.microsoftLoginFinish();
+    if (attempt !== msAttempt) return;
     await accounts.added(a);
-    return a;
-  });
+    addedName.value = a.name;
+    if (step.value === 2) step.value = 3;
+  } catch (e) {
+    if (attempt === msAttempt) message.value = { ok: false, text: errText(e) };
+  } finally {
+    if (attempt === msAttempt) {
+      device.value = null;
+      msBusy.value = false;
+    }
+  }
+}
+
+/** 不等后端轮询结束，界面立刻回到可以重新选择的状态 */
+function cancelMicrosoft() {
+  if (!msBusy.value) return;
+  msAttempt++;
+  device.value = null;
+  msBusy.value = false;
+  api.microsoftLoginCancel().catch(() => {});
+}
 const addOffline = () =>
   run(async () => {
     const a = await api.addOfflineAccount(offlineName.value);
@@ -98,7 +126,7 @@ async function copyAndOpen() {
 }
 
 async function finish() {
-  if (busy.value) await api.microsoftLoginCancel().catch(() => {});
+  cancelMicrosoft();
   await patch({ onboarded: true }).catch(() => {});
   emit("close");
 }
@@ -148,18 +176,25 @@ const title = computed(() => t(`onboarding.title.${step.value}`));
 
         <template v-else-if="step === 2">
           <div class="tabs">
-            <a v-for="tab in tabs" :key="tab.key" :class="{ active: mode === tab.key }" @click="!busy && (mode = tab.key)">{{ tab.label }}</a>
+            <a v-for="tab in tabs" :key="tab.key" :class="{ active: mode === tab.key }" @click="mode = tab.key; message = null">{{ tab.label }}</a>
           </div>
           <div class="acc-body">
             <template v-if="mode === 'microsoft'">
               <p class="small">{{ $t("onboarding.msHint") }}</p>
               <p v-if="isStore" class="small">{{ $t("onboarding.storeHint") }}</p>
               <template v-if="device">
+                <p class="small"><i18n-t keypath="account.deviceHint"><b class="uri">{{ device.verificationUri }}</b></i18n-t></p>
                 <p>{{ $t("onboarding.code") }}<b class="code">{{ device.userCode }}</b></p>
-                <button class="btn" @click="copyAndOpen">{{ copied ? $t("onboarding.copied") : $t("onboarding.copyAndOpen") }}</button>
+                <div class="form-row">
+                  <button class="btn primary" @click="copyAndOpen">{{ copied ? $t("onboarding.copied") : $t("onboarding.copyAndOpen") }}</button>
+                  <button class="btn" @click="cancelMicrosoft">{{ $t("common.cancel") }}</button>
+                </div>
                 <p class="muted small">{{ $t("onboarding.waiting") }}</p>
               </template>
-              <button v-else class="btn primary" :disabled="busy" @click="startMicrosoft">{{ $t("onboarding.msStart") }}</button>
+              <div v-else class="form-row">
+                <button class="btn primary" :disabled="msBusy" @click="startMicrosoft">{{ msBusy ? $t("account.requesting") : $t("onboarding.msStart") }}</button>
+                <button v-if="msBusy" class="btn" @click="cancelMicrosoft">{{ $t("common.cancel") }}</button>
+              </div>
             </template>
             <template v-else-if="mode === 'offline'">
               <p class="small">{{ $t("onboarding.offlineHint") }}</p>
@@ -221,7 +256,8 @@ const title = computed(() => t(`onboarding.title.${step.value}`));
 .acc-body .input { width: 100%; }
 .form-row { display: flex; gap: 8px; width: 100%; }
 .form-row .input { flex: 1; }
-.code { font-size: 22px; letter-spacing: 3px; color: var(--grass); }
+.uri { user-select: text; }
+.code { user-select: text; font-size: 22px; letter-spacing: 3px; color: var(--grass); }
 .ok-text { color: var(--grass); }
 .actions { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); }
 .skip { font-size: 12px; cursor: pointer; }

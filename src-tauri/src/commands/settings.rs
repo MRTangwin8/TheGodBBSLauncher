@@ -23,10 +23,15 @@ pub async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Re
     let mut current = state.settings.write().await;
     // 「上次启动的版本」只由启动命令记录：界面那份设置可能是启动之前读的，不能让它把新记录盖回去
     settings.last_version = current.last_version.clone();
+    // 游戏目录只由「更改位置」（迁移命令）修改，同样不能被旧值盖回去
+    settings.game_dir = current.game_dir.clone();
+    let source_changed = settings.download_source != current.download_source;
     config::save(&state.config_path, &settings)?;
     *current = settings;
     drop(current);
-    *state.auto_source.lock().await = None;
+    if source_changed {
+        *state.auto_source.lock().await = None;
+    }
     Ok(())
 }
 
@@ -134,26 +139,56 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
+/// 点了关闭窗口（自绘按钮、Alt+F4、macOS 红灯都走这里）：有任务在跑就先不关，让界面问一声。
+/// 返回 true 表示拦下。界面没反应（卡死）时再点一次就直接关，不能把用户锁在里面
+pub fn on_close_requested(app: &AppHandle) -> bool {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    if !state.is_busy() || state.closing.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    app.emit("close-requested", ()).is_ok()
+}
+
+/// 用户对「还有任务，确定要关吗」的回答
+#[tauri::command]
+pub async fn close_answer(window: tauri::WebviewWindow, state: State<'_, AppState>, close: bool) -> Result<()> {
+    state.closing.store(false, Ordering::SeqCst);
+    if close {
+        window.destroy().map_err(|e| Error::Other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// 更新会退出启动器：有任务或游戏在跑时不能开始
+async fn ensure_can_update(state: &AppState) -> Result<()> {
+    if state.is_busy() || !state.games.lock().await.is_empty() {
+        return Err(Error::coded("update.busy", &[], "还有下载 / 安装任务或游戏在进行，更新要重启启动器，等它们结束再更新"));
+    }
+    Ok(())
+}
+
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// 下载并安装用户确认过的版本，装完重启。
 /// 更新清单只从本仓库对应标签的 Release 里取，安装包必须通过内置公钥的签名校验，校验不过不会安装。
 #[tauri::command]
-pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
+pub async fn install_update(app: AppHandle, state: State<'_, AppState>, version: String) -> Result<()> {
     if !updater_enabled(&app) {
         return Err(Error::Other("这个版本没有内置更新签名密钥，不能在应用内更新，请前往发布页下载安装".into()));
     }
+    ensure_can_update(&state).await?;
     let tag = update::release_tag(&version)?;
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err(Error::Other("更新正在进行中".into()));
     }
-    let result = do_install(&app, &tag, version.trim().trim_start_matches(['v', 'V'])).await;
+    let result = do_install(&app, &state, &tag, version.trim().trim_start_matches(['v', 'V'])).await;
     INSTALLING.store(false, Ordering::SeqCst);
     result?;
     app.restart()
 }
 
-async fn do_install(app: &AppHandle, tag: &str, version: &str) -> Result<()> {
+async fn do_install(app: &AppHandle, state: &AppState, tag: &str, version: &str) -> Result<()> {
     let fail = |what: &str, e: &dyn std::fmt::Display| Error::Other(format!("{what}：{e}"));
     let manifest = format!("https://github.com/{}/releases/download/{tag}/latest.json", update::REPO);
     let url = manifest.parse().map_err(|e| fail("更新地址不合法", &e))?;
@@ -174,8 +209,8 @@ async fn do_install(app: &AppHandle, tag: &str, version: &str) -> Result<()> {
     }
     let mut downloaded = 0u64;
     let handle = app.clone();
-    update
-        .download_and_install(
+    let bytes = update
+        .download(
             move |chunk, total| {
                 downloaded += chunk as u64;
                 let _ = handle.emit(UPDATE_PROGRESS_EVENT, UpdateProgress { downloaded, total });
@@ -183,5 +218,8 @@ async fn do_install(app: &AppHandle, tag: &str, version: &str) -> Result<()> {
             || {},
         )
         .await
-        .map_err(|e| fail("下载或安装失败", &e))
+        .map_err(|e| fail("下载或安装失败", &e))?;
+    // 下载更新包的这段时间里可能又开始了别的任务
+    ensure_can_update(state).await?;
+    update.install(bytes).map_err(|e| fail("下载或安装失败", &e))
 }

@@ -84,7 +84,9 @@ pub async fn world_backups(state: State<'_, AppState>, version_id: String) -> Re
 #[tauri::command]
 pub async fn world_backup(state: State<'_, AppState>, version_id: String, world: String) -> Result<Backup> {
     let _task = state.begin_task()?;
-    let (_, dir, _) = locate(&state, &version_id).await?;
+    let (game, dir, global) = locate(&state, &version_id).await?;
+    // 游戏开着时区块写了一半，备份出来可能是坏档
+    ensure_idle(&state, &game, &dir, global, "游戏还开着，先退出游戏再备份存档").await?;
     blocking(move || saves::backup(&dir, &world)).await
 }
 

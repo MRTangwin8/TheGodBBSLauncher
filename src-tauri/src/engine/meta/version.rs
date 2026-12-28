@@ -43,7 +43,12 @@ pub struct VersionJson {
     /// 客户端 jar 所在的版本 id；继承时指向父版本
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jar: Option<String>,
+    /// 原版被改名 / 复制后，真正的 MC 版本号（启动器自己加的字段，键名是 `MC_VERSION_KEY`）
+    #[serde(rename = "godbbsMcVersion", default, skip_serializing_if = "Option::is_none")]
+    pub mc_version: Option<String>,
 }
+
+pub const MC_VERSION_KEY: &str = "godbbsMcVersion";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Arguments {
@@ -421,6 +426,7 @@ impl VersionJson {
             release_time: self.release_time.or(parent.release_time),
             time: self.time.or(parent.time),
             jar: self.jar.or(parent.jar).or(Some(parent.id)),
+            mc_version: self.mc_version.or(parent.mc_version),
         }
     }
 
@@ -457,6 +463,28 @@ impl VersionJson {
     }
 }
 
+/// 像不像 Mojang 的版本号：1.21.1、26.3、1.20-pre1、26.4-snapshot-7、24w44a、b1.7.3、a1.2.6……
+fn looks_like_mc(id: &str) -> bool {
+    let core = id.trim_start_matches(['a', 'b', 'c']);
+    core.starts_with(|c: char| c.is_ascii_digit())
+        && core.contains(['.', 'w'])
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+}
+
+/// 没有继承关系的版本是哪个 MC 版本：名字就是版本号的直接用；
+/// 改过名的（以前改名时没记下来）看客户端 jar 里的 version.json（1.14 起有）；都看不出来只好用名字
+pub fn vanilla_mc_version(id: &str, jar: &Path) -> String {
+    if looks_like_mc(id) {
+        return id.to_string();
+    }
+    let from_jar = || {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+        let v: serde_json::Value = serde_json::from_reader(zip.by_name("version.json").ok()?).ok()?;
+        v["id"].as_str().filter(|s| looks_like_mc(s)).map(str::to_string)
+    };
+    from_jar().unwrap_or_else(|| id.to_string())
+}
+
 /// 沿 inheritsFrom 找到最底层的版本 id，即实际的 Minecraft 版本（如 fabric-loader-x-1.21.1 → 1.21.1）
 pub async fn base_minecraft_version(versions_dir: &Path, id: &str) -> Result<String> {
     let mut cur = id.to_string();
@@ -469,7 +497,10 @@ pub async fn base_minecraft_version(versions_dir: &Path, id: &str) -> Result<Str
         let v: VersionJson = serde_json::from_str(&text)?;
         match v.inherits_from {
             Some(parent) => cur = parent,
-            None => return Ok(cur),
+            None => {
+                let jar = versions_dir.join(&cur).join(format!("{cur}.jar"));
+                return Ok(v.mc_version.filter(|m| !m.is_empty()).unwrap_or_else(|| vanilla_mc_version(&cur, &jar)));
+            }
         }
     }
     Err(Error::Other(format!("版本 {id} 的继承层级太深")))
@@ -496,6 +527,26 @@ pub struct AssetObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mc_version_of_renamed_vanilla_comes_from_the_jar() {
+        use std::io::Write;
+        for id in ["1.21.1", "26.3", "1.20-pre1", "26.4-snapshot-7", "24w44a", "b1.7.3", "a1.2.6"] {
+            assert!(looks_like_mc(id), "{id}");
+        }
+        for id in ["1.21.1 (2)", "我的生存", "MyPack", "survival", "1.21.1-Fabric"] {
+            assert!(!looks_like_mc(id), "{id}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("x.jar");
+        assert_eq!(vanilla_mc_version("我的生存", &jar), "我的生存", "没有 jar 时只好用名字");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+        w.start_file("version.json", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(br#"{"id": "1.20.1", "name": "1.20.1"}"#).unwrap();
+        w.finish().unwrap();
+        assert_eq!(vanilla_mc_version("我的生存", &jar), "1.20.1");
+        assert_eq!(vanilla_mc_version("1.21.1", &jar), "1.21.1");
+    }
 
     fn win() -> Platform {
         Platform { os: "windows", arch: "x86_64", os_version: "10.0".into() }

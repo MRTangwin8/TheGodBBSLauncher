@@ -44,19 +44,15 @@ pub async fn list_versions(client: &reqwest::Client, primary: mirror::Source, ki
     Ok(list)
 }
 
-pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, loader: &str) -> Result<String> {
+/// 装成版本 `target`（目录已经由 `loader::install` 独占新建好）
+pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, loader: &str, target: &str) -> Result<()> {
     let url = format!("{}/versions/loader/{mc}/{loader}/profile/json", meta_base(kind));
     let text = fetch_text(ctx.client, &url, ctx.downloader.primary).await?;
     let profile: VersionJson =
         serde_json::from_str(&text).map_err(|_| Error::coded("loader.unsupported", &[("loader", &loader), ("mc", &mc)], format!("{loader} 不支持 Minecraft {mc}")))?;
-    let id = profile.id.clone();
-
-    let path = ctx.game.version_json(&id);
-    tokio::fs::create_dir_all(path.parent().expect("版本目录")).await?;
-    tokio::fs::write(&path, &text).await?;
 
     download_libraries(ctx, &profile, ctx.platform).await?;
-    Ok(id)
+    super::write_version_json(ctx.game, target, &text)
 }
 
 /// 只下载 profile 自己新增的库（原版部分已经装过了）

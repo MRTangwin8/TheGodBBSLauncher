@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, inTauri, onLaunchRequest } from "./api";
+import { api, inTauri, onCloseRequested, onLaunchRequest } from "./api";
 import { useSettingsStore } from "./stores/settings";
 import { useVersionsStore } from "./stores/versions";
 import { useAccountsStore } from "./stores/accounts";
 import { useModpackStore } from "./stores/modpack";
 import { currentLayout, pendingThemeImport, setupAppearance } from "./appearance";
-import { setupI18n } from "./i18n";
+import { setupI18n, t } from "./i18n";
+import { ask } from "./utils";
 import ProgressFloat from "./components/ProgressFloat.vue";
 import ModpackImportDialog from "./components/ModpackImportDialog.vue";
 import ThemeImportDialog from "./components/ThemeImportDialog.vue";
 import UpdateDialog from "./components/UpdateDialog.vue";
 import OnboardingDialog from "./components/OnboardingDialog.vue";
+import TextDialog from "./components/TextDialog.vue";
+import CrashNotice from "./components/CrashNotice.vue";
 import { checkForUpdate, pendingUpdate, skipUpdate } from "./update";
 import { loadAnnouncements } from "./announcements";
 import { isStore } from "./edition";
@@ -42,7 +45,11 @@ function onKey(e: KeyboardEvent) {
 
 async function launchFromShortcut(id: string) {
   await Promise.all([accounts.load(), versions.loadInstalled()]);
-  if (!versions.installed.some((v) => v.id === id) || launcher.game.launching) return;
+  if (launcher.game.launching) return;
+  if (!versions.installed.some((v) => v.id === id)) {
+    launcher.game.error = t("launch.shortcutGone", { id });
+    return;
+  }
   launcher.launch(id);
 }
 
@@ -69,6 +76,8 @@ onMounted(() => {
       if (id) launchFromShortcut(id);
     });
     onLaunchRequest(launchFromShortcut);
+    // 有任务在跑时点了关闭：后端先拦下，这里问清楚
+    onCloseRequested(async () => api.closeAnswer(await ask(t("win.closeBusy"))));
   }
   // 把整合包或主题文件拖进窗口直接导入
   if (inTauri) {
@@ -89,8 +98,10 @@ onMounted(() => {
 <template>
   <component :is="shell" />
   <ProgressFloat />
-  <ModpackImportDialog v-if="modpack.importPath" :path="modpack.importPath" @close="modpack.importPath = null" />
-  <ThemeImportDialog v-if="pendingThemeImport" :path="pendingThemeImport" @close="pendingThemeImport = null" />
+  <CrashNotice />
+  <TextDialog />
+  <ModpackImportDialog v-if="modpack.importPath" :key="modpack.importPath" :path="modpack.importPath" @close="modpack.importPath = null" />
+  <ThemeImportDialog v-if="pendingThemeImport" :key="pendingThemeImport" :path="pendingThemeImport" @close="pendingThemeImport = null" />
   <OnboardingDialog v-if="settings.settings && !settings.settings.onboarded && !onboardClosed" @close="onboardClosed = true" />
   <UpdateDialog v-if="pendingUpdate && settings.settings?.onboarded" :info="pendingUpdate" @close="pendingUpdate = null" @skip="skipUpdate" />
 </template>

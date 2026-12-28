@@ -85,6 +85,19 @@ fn legacy_forge_on_new_java() {
 }
 
 #[test]
+fn java_version_and_gc_messages() {
+    let first = |log: &str| rules().analyze(log, Some(1)).into_iter().next().expect("要有结论");
+    let f = first("Exception in thread \"main\" java.lang.UnsupportedClassVersionError: net/minecraft/client/main/Main : Unsupported major.minor version 52.0");
+    assert_eq!(f.id, "java-too-old");
+    assert!(f.description.contains("Java 8"), "{}", f.description);
+    let f = first("java.lang.IllegalArgumentException: Unsupported class file major version 69");
+    assert_eq!(f.id, "java-too-new");
+    assert!(f.description.contains("Java 25"), "{}", f.description);
+    let f = first("Error occurred during initialization of VM\nMultiple garbage collectors selected\nError: Could not create the Java Virtual Machine.");
+    assert_eq!(f.id, "jvm-multiple-gc");
+}
+
+#[test]
 fn out_of_memory() {
     let f = rules().analyze(fixture!("oom.log"), Some(-1));
     assert_eq!(f[0].id, "out-of-memory");

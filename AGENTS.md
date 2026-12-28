@@ -122,6 +122,24 @@ src/
 ### 确认框
 - 二次确认一律 `if (!(await ask(...))) return;`（`src/utils.ts`），**不要直接用 `confirm()`**：Tauri 的对话框插件把 `window.confirm` 换成了返回 Promise 的版本，`!confirm(...)` 永远是假，用户还没点就已经执行了。浏览器预览里看不出这个问题，只在真实窗口里出现。
 
+- 要用户输入一行字用 `askText(message, initial)`，只提示一句话用 `notice(message)`（`src/dialogs.ts`，界面是 `TextDialog`），不要用 `prompt()` / `alert()`。强制结束游戏用 `confirmKill(runId)`（`src/composables/killGame.ts`），里面带确认。
+
+### 版本文件夹与数据安全
+- **存档就在版本文件夹里**，任何会删、覆盖、改名版本文件夹的代码都要先想到存档：
+  - 装加载器、导入整合包只往**自己刚新建的** `versions/<名字>` 里写（`create_version_dir`，已存在就报错），失败时也只删这个目录；`version.json` 最后才写。不要用安装器自带的 id 当临时目录，那里可能是用户的旧版本。
+  - `delete_version(id, permanent)` 默认进系统回收站；进不了回收站时报 `install.trash`，由界面再确认一次才彻底删除。还有版本 `inheritsFrom` 它时拒绝删除。
+  - 改名、复制、删除开头调 `ensure_unused`：正在运行或正在安装的版本不能动。改名后设置里的「上次启动的版本」和快捷按钮跟着改。
+- **补全文件** `repair_version(id)`：任何版本都能用，校验整条 `inheritsFrom` 链的内容（不只看大小），整合包没下完的文件也一起补。装到一半的版本在目录里有未完成标记。
+- **整合包没下完的文件**记在 `versions/<id>/.modpack-pending.json`（`engine/modpack/pending.rs`）：下载失败保留实例、报 `modpack.partial`，之后「继续安装」接着下；用户取消才删掉实例。
+- **真实 MC 版本**：改过名、复制出来的原版从名字看不出版本，用 `base_minecraft_version`（先读 `godbbsMcVersion` 字段，再读 jar 里的 `version.json`），不要自己从 id 猜。
+- **配置类 JSON** 一律用 `engine/fsutil.rs`：`write_atomic` 先写临时文件再改名；`read_json` 读不懂时把原文件另存成 `.broken`，不会悄悄用默认值盖掉。
+- **关闭窗口**：有任务在跑时后端拦下关闭、发 `close-requested`，界面问过用户后调 `close_answer`。应用内更新在下载完、安装前还会再查一次有没有任务或游戏在跑。
+
+### 启动规则
+- **Java**：优先用主版本号正好的；没有就下载；下载失败才退而用更高版本的 Java。64 位系统上不用 32 位 Java。自己下载的运行时带完成标记，没标记的当作没装好。
+- **natives 只解压旧格式的**（1.18 及以前）：1.19 起的 `:natives-xxx` 独立库和官方启动器一样不解压，由 LWJGL 自己解到临时目录。多解一份会让 LWJGL 改用这份刚生成的文件，被杀毒软件扫描占住时游戏直接崩。
+- **登录服务器连不上**（`Error::is_transient()`：网络错误、5xx、429）时用上次的登录信息离线启动，`LaunchResult.offline = true`，日志页会提示；明确的登录失效才要求重新登录。
+
 ### 长任务与进度
 - 用事件推送：`install-progress`、`game-log`、`game-exit`。前端用 `api/index.ts` 导出的 `onInstallProgress` / `onGameLog` / `onGameExit` 订阅；新事件照此加一个导出。
 - 下载任务带 `jobId`，进度显示在 `ProgressFloat`。
@@ -245,7 +263,7 @@ cd src-tauri && cargo clippy && cargo test
 - 测试启动游戏后记得关掉自己拉起的 java 进程，别留在用户机器上。
 - 写含中文的文件优先用编辑工具；Bash heredoc 里的 Python 可能把中文搞乱，用 `python -X utf8` 跑脚本文件更稳。
 
-## 7. 当前状态（2026-10-30，v0.3.7）
+## 7. 当前状态（2026-12-24，v0.4.3 之后，未发布）
 
 已完成（详见 README 进度）：
 - 原版、Java、账号、启动；
@@ -253,6 +271,7 @@ cd src-tauri && cargo clippy && cargo test
 - 资源中心（含下载时兼容性检查）、整合包导入导出；
 - 版本管理：模组更新（Modrinth / CurseForge）、存档备份恢复、服务器列表、截图浏览；
 - 应用内更新（签名校验）、游戏目录迁移、按钮自定义、公告栏；
+- 联机大厅、任务取消、OptiFine、复制版本、桌面快捷方式、日志分享、删除版本（回收站）、补全任意版本；
 - 微软商店版已上架（见第 6 节）。
 
 界面：
@@ -265,7 +284,7 @@ cd src-tauri && cargo clippy && cargo test
 - 首页：经典布局带快速启动，侧栏和现代布局用启动器式首页；
 - 游玩时长统计、记住上次启动的版本。
 
-待办候选（见 docs/STATUS.md）：安装包代码签名、任务取消、整合包路径检查补全（Windows 保留名等）、Apple 芯片上的老版本（LWJGL 2）、插件系统。
+待办候选（见 docs/STATUS.md）：安装包代码签名、Apple 芯片上的老版本（LWJGL 2）、插件系统。
 
 更新检测：`engine/update.rs` 读 GitHub Releases 列表（不用 `/releases/latest`，它不返回预发布），自己比较版本号；`src/update.ts` 管启动时的静默检查和"跳过此版本"。接口返回的版本号、网址都按不可信数据处理，发布页网址由仓库地址和标签自己拼。
 

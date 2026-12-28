@@ -5,6 +5,7 @@ import { api, inTauri, onMigrateProgress } from "../api";
 import type { DirStats, GameDirInfo, MigrateProgress, MigrateReport } from "../api/types";
 import { useGameStore } from "../stores/game";
 import { useSettingsStore } from "../stores/settings";
+import { useVersionsStore } from "../stores/versions";
 import { formatBytes } from "../utils";
 import { errText, t } from "../i18n";
 
@@ -73,6 +74,7 @@ async function run() {
   try {
     report.value = await api.gameDirMigrate(target.value.trim(), props.fromLegacy || (moveFiles.value && hasOld.value), props.fromLegacy);
     await settings.load();
+    await useVersionsStore().loadInstalled();
   } catch (e) {
     error.value = errText(e);
   } finally {

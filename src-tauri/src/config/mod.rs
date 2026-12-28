@@ -10,7 +10,7 @@ mod buttons;
 pub use buttons::{Buttons, QuickAction};
 pub(crate) use buttons::{clean_text, is_hex_color};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// .minecraft 根目录（libraries / assets 在所有实例间共享）
@@ -149,6 +149,9 @@ impl Settings {
         if self.game_dir.as_os_str().is_empty() || !self.game_dir.is_absolute() {
             self.game_dir = default_game_dir();
         }
+        // 太小的内存（比如把 4096 打成 4）游戏根本起不来
+        let range = crate::engine::instance::MEMORY_RANGE;
+        self.memory_mb = self.memory_mb.map(|mb| mb.clamp(*range.start(), *range.end()));
         self.buttons = self.buttons.sanitized();
         if !LANGUAGES.contains(&self.language.as_str()) {
             self.language = "auto".into();
@@ -252,7 +255,7 @@ impl Settings {
 /// 读不到或解析失败都回退默认值，不让坏配置挡住启动
 pub fn load(path: &Path) -> Settings {
     let text = std::fs::read_to_string(path).ok();
-    let mut settings = text.as_deref().and_then(|s| serde_json::from_str::<Settings>(s).ok()).unwrap_or_default();
+    let mut settings = crate::engine::fsutil::read_json::<Settings>(path).unwrap_or_default();
     // 设置文件是旧版本写的（没有 onboarded 字段）：说明不是新用户，不弹引导
     if text.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).is_some_and(|v| v.get("onboarded").is_none()) {
         settings.onboarded = true;
@@ -264,7 +267,7 @@ pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(settings)?)
+    crate::engine::fsutil::write_atomic(path, serde_json::to_string_pretty(settings)?)
 }
 
 /// 按空白切分参数，双引号/单引号内的空白保留

@@ -242,14 +242,33 @@ fn find_java_under(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for e in entries.flatten() {
-        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        // 点开头的是下载 / 解压到一半的临时文件夹
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && !e.file_name().to_string_lossy().starts_with('.') {
             find_java_under(&e.path(), depth - 1, out);
         }
     }
 }
 
+/// 启动器自己下载的 Java 装完整了的标记（放在 runtime/<名字>/ 里）
+const COMPLETE_MARK: &str = ".godbbs-complete";
+
+/// 启动器自己下载的 Java：确认是装完整的。老版本下载到一半失败会留下缺文件的 Java，那时没有标记，
+/// 所以没标记的实际跑一次，能跑就补上标记，跑不起来就不用它
+async fn own_runtime_ok(exe: &Path, roots: &[PathBuf]) -> bool {
+    let Some(top) = roots.iter().find_map(|r| Some(r.join(exe.strip_prefix(r).ok()?.components().next()?))) else { return true };
+    if top.join(COMPLETE_MARK).exists() {
+        return true;
+    }
+    let ok = run_java(exe, &["-version"]).await.is_some_and(|t| parse_version_output(&t).is_some());
+    if ok {
+        let _ = std::fs::write(top.join(COMPLETE_MARK), b"");
+    }
+    ok
+}
+
 /// 扫描本机所有 Java，`extra_roots` 放启动器自己下载的 runtime 目录
 pub async fn scan(extra_roots: Vec<PathBuf>) -> Vec<JavaInstall> {
+    let own_roots = extra_roots.clone();
     let exes = tokio::task::spawn_blocking(move || {
         let mut exes = Vec::new();
         if let Some(home) = std::env::var_os("JAVA_HOME") {
@@ -272,6 +291,9 @@ pub async fn scan(extra_roots: Vec<PathBuf>) -> Vec<JavaInstall> {
 
     let mut found = Vec::new();
     for exe in exes {
+        if !own_runtime_ok(&exe, &own_roots).await {
+            continue;
+        }
         if let Some(j) = inspect(&exe).await {
             if !found.iter().any(|f: &JavaInstall| f.version == j.version && f.arch == j.arch && f.vendor == j.vendor) {
                 found.push(j);
@@ -282,11 +304,26 @@ pub async fn scan(extra_roots: Vec<PathBuf>) -> Vec<JavaInstall> {
     found
 }
 
+/// 在这个系统上能不能用这种架构的 Java。32 位 Java 在 64 位系统上虽然能跑，但内存最多只有 1.5 GB 左右，
+/// 而且我们解压的是 64 位的本地库，一启动就崩，所以不用；ARM 系统能转译运行 x64
+fn arch_usable(arch: &str, platform: &Platform) -> bool {
+    arch.is_empty() || arch == platform.arch || (platform.arch == "arm64" && platform.os != "linux" && arch == "x86_64")
+}
+
+/// 不用下载、可以放心直接用的 Java：主版本一致的（要 16 的 1.17 用 17 也没问题）。
+/// 更高的版本不算：Forge 和不少模组认不出太新的 Java 编译的类，会直接崩溃
+pub fn pick_exact<'a>(installs: &'a [JavaInstall], major: u32, platform: &Platform) -> Option<&'a JavaInstall> {
+    pick(installs, major, platform).filter(|j| j.major == major || (major, j.major) == (16, 17))
+}
+
 /// 为需要 `major` 的版本选 Java：优先同主版本；16+ 允许用更高版本；Java 8 只认 8（旧版和高版本 Java 兼容性差）。
 /// 同条件下优先和系统架构一致的。
 pub fn pick<'a>(installs: &'a [JavaInstall], major: u32, platform: &Platform) -> Option<&'a JavaInstall> {
     let arch_ok = |j: &JavaInstall| j.arch.is_empty() || j.arch == platform.arch;
     let score = |j: &JavaInstall| -> Option<(u32, u32)> {
+        if !arch_usable(&j.arch, platform) {
+            return None;
+        }
         let distance = if j.major == major {
             0
         } else if major >= 16 && j.major > major {
@@ -448,7 +485,11 @@ async fn install_mojang(
     let manifest: RuntimeManifest = fetch_json(client, &entry.manifest.url, downloader.primary).await?;
 
     // 借用 x64 版时放到单独的文件夹，免得和以后可能出现的原生版混在一起
-    let dir = if Some(key.as_str()) == runtime_platform(platform) { runtime_root.join(component) } else { runtime_root.join(format!("{component}-{key}")) };
+    let name = if Some(key.as_str()) == runtime_platform(platform) { component.clone() } else { format!("{component}-{key}") };
+    let dest = runtime_root.join(&name);
+    // 先下到临时文件夹，全部到齐才换过去：下载到一半的 Java 绝不能被当成能用的。
+    // 失败或取消时临时文件夹留着，下次接着下（已有的会核对 SHA1）
+    let dir = runtime_root.join(format!(".{name}.partial"));
     let mut tasks = Vec::new();
     for (rel, file) in &manifest.files {
         let path = join_rel(&dir, rel);
@@ -486,7 +527,12 @@ async fn install_mojang(
     if !java.is_file() {
         return Err(Error::Other(format!("下载完成但找不到 {}", java.display())));
     }
-    Ok(java)
+    std::fs::write(dir.join(COMPLETE_MARK), b"")?;
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(&dir, &dest)?;
+    Ok(runtime_java(&dest, platform))
 }
 
 #[cfg(test)]
@@ -562,6 +608,26 @@ mod tests {
         assert_eq!(normalize_arch(&r["OS_ARCH"]), "x86_64");
     }
 
+    #[tokio::test]
+    async fn broken_or_partial_own_runtime_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for name in ["broken", ".half.partial", "marked"] {
+            let bin = root.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join(JAVA_EXE), "不是程序").unwrap();
+        }
+        std::fs::write(root.join("marked").join(COMPLETE_MARK), "").unwrap();
+        let mut found = Vec::new();
+        find_java_under(&root, 4, &mut found);
+        assert_eq!(found.len(), 2, "临时文件夹不算：{found:?}");
+        let exe = |n: &str| root.join(n).join("bin").join(JAVA_EXE);
+        let roots = [root.clone()];
+        assert!(!own_runtime_ok(&exe("broken"), &roots).await);
+        assert!(own_runtime_ok(&exe("marked"), &roots).await);
+        assert!(own_runtime_ok(Path::new("/other/bin/java"), &roots).await, "别处装的不归这里管");
+    }
+
     #[test]
     fn picks_matching_java() {
         let p = Platform { os: "windows", arch: "x86_64", os_version: String::new() };
@@ -569,6 +635,12 @@ mod tests {
         assert_eq!(pick(&all, 8, &p).unwrap().arch, "x86_64");
         assert_eq!(pick(&all, 17, &p).unwrap().major, 17);
         assert_eq!(pick(&all, 16, &p).unwrap().major, 17);
+        assert!(pick(&[j(8, "x86")], 8, &p).is_none(), "64 位系统不用 32 位 Java");
+        assert!(pick(&[j(8, "x86")], 8, &Platform { arch: "x86", ..p.clone() }).is_some());
+        assert!(pick(&[j(8, "x86_64")], 8, &Platform { arch: "arm64", ..p.clone() }).is_some(), "ARM 可以转译 x64");
+        assert_eq!(pick_exact(&all, 21, &p).unwrap().major, 21);
+        assert_eq!(pick_exact(&all, 16, &p).unwrap().major, 17);
+        assert!(pick_exact(&[j(25, "x86_64")], 21, &p).is_none(), "太新的不直接用，去下载对的");
         assert!(pick(&[j(17, "x86_64")], 8, &p).is_none());
         assert!(pick(&[j(17, "x86_64")], 21, &p).is_none());
     }

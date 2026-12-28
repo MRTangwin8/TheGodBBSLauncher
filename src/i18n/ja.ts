@@ -52,6 +52,7 @@ const ja: typeof zhCN = {
     collapseShort: "閉じる",
   },
   win: {
+    closeBusy: "まだ終わっていないタスク（ダウンロード・インストール・インポート・移行）があります。今閉じると中断されます。\n\nランチャーを閉じますか？",
     minimize: "最小化",
     maximize: "最大化",
     restore: "元に戻す",
@@ -211,6 +212,9 @@ const ja: typeof zhCN = {
     filesFailed: "{n} 個のファイルのダウンロードに失敗しました：{reason}",
   },
   launch: {
+    killConfirm: "強制終了するとセーブが間に合わず、最後の自動保存以降の進行状況が失われます。できればゲーム内から終了してください。\n\n強制終了しますか？",
+    offline: "ログインサーバーに接続できないため、前回のログイン情報でオフライン起動しました。シングルプレイは遊べますが、アカウント認証が必要なサーバーには入れません。",
+    shortcutGone: "ショートカットの対象バージョン「{id}」が見つかりません。名前が変わったか、削除された可能性があります",
     preparing: "準備中…",
     downloadingJava: "Java をダウンロード中…",
     completingFiles: "ファイルを修復中 {done}/{total}",
@@ -284,6 +288,13 @@ const ja: typeof zhCN = {
     more: "さらに読み込む（残り {n} 件）",
   },
   versions: {
+    more: "その他",
+    repairTip: "このバージョンの全ファイルを検証し、足りないものや壊れたものを再ダウンロードします。ローダーや Modpack にも使えます",
+    deleteConfirm: "「{id}」を削除しますか？（{size}）",
+    deleteWorlds: "⚠ 中にあるワールド {n} 個も一緒に削除されます。",
+    deleteBackups: "ワールドのバックアップ {n} 個も一緒に削除されます。",
+    deleteTrash: "システムのごみ箱に移動するので、間違えたときはそこから元に戻せます。",
+    deletePermanent: "{err}\n\n代わりに「{id}」を完全に削除しますか？ワールドや Mod も一緒に消え、元に戻せません。",
     renamePrompt: "「{id}」の新しい名前（ワールドや Mod も一緒に移動します）：",
     currentAccount: "現在のアカウント：{0}",
     gameVersion: "ゲームバージョン",
@@ -303,6 +314,8 @@ const ja: typeof zhCN = {
     empty: "まだスレッドがありません。{0} からインストールしましょう",
   },
   log: {
+    crashNotice: "「{id}」が異常終了しました",
+    viewReason: "原因を見る",
     killed: "手動で終了しました",
     exitOk: "ゲームは正常に終了しました",
     exitOkCode: "ゲームは正常に終了しました（終了コード {code}：一部の MOD は終了コードを 0 以外にしますが、ログでは正常に終了しているので問題ありません）",
@@ -582,6 +595,9 @@ const ja: typeof zhCN = {
     done: "使いはじめる",
   },
   settings: {
+    memoryRange: "最大メモリは {min}～{max} MB の範囲で入力するか、空欄（自動）にしてください",
+    feedback: "問題を報告",
+    feedbackHint: "ブラウザーで GitHub の Issues ページを開きます（GitHub アカウントが必要です）",
     appearance: "外観",
     appearanceHint: "レイアウト、配色、ライト / ダーク、背景画像は {0} で切り替えられます。",
     languageHint: "「システムに合わせる」では、中国語のシステムは中国語、日本語のシステムは日本語、それ以外はすべて英語で表示します。",
@@ -1047,7 +1063,17 @@ const ja: typeof zhCN = {
       download: "Java のダウンロードに失敗しました：{reason}",
       unavailable: "公式にも Azul にもこのプラットフォーム（{platform}）向けの Java {major} がありません。手動でインストールして設定で選択してください",
     },
+    modpack: {
+      partial: "Modpack の {n} 個のファイルをダウンロードできませんでした（例：{path}：{reason}）。ダウンロード済みのファイルは残っています。「バージョン管理」の「インストールを再開」から続けられます",
+    },
+    update: {
+      busy: "ダウンロードやインストール、またはゲームが実行中です。更新するとランチャーが再起動するため、終わってから更新してください",
+    },
     install: {
+      localLibs: "ローダーのインストール時に作られたファイルがなく、修復できません。ローダーを再インストールしてください：{path}",
+      versionRunning: "「{id}」は実行中です。先にゲームを終了してください",
+      hasDependents: "「{id}」を必要とするバージョンがあります：{list}。先にそちらを削除してください",
+      trash: "ごみ箱に移動できませんでした：{detail}",
       busy: "{id} はすでにインストール中です。少々お待ちください",
       loaderBusy: "このローダーはすでにインストール中です。少々お待ちください",
       vanillaFailed: "バニラ {mc} の {n} 個のファイルのダウンロードに失敗しました：{reason}",
@@ -1063,6 +1089,7 @@ const ja: typeof zhCN = {
       needVanilla: "先にバニラ {mc} をインストールしてください",
     },
     auth: {
+      unavailable: "ログインサーバーに問題が発生しています（HTTP {status}）。しばらくしてからお試しください",
       msLost: "正規版のログイン情報が失われました。もう一度ログインしてください",
       msExpired: "正規版のログインの有効期限が切れました。もう一度ログインしてください",
       msInvalid: "正規版のログインが無効になりました。もう一度ログインしてください（{code}）",

@@ -45,6 +45,13 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if commands::settings::on_close_requested(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::settings::get_settings,
             commands::announce::get_announcements,
@@ -62,12 +69,16 @@ pub fn run() {
             commands::settings::theme_import,
             commands::settings::check_update,
             commands::settings::install_update,
+            commands::settings::close_answer,
             commands::versions::get_version_manifest,
             commands::versions::list_installed_versions,
             commands::versions::install_version,
             commands::versions::cancel_job,
             commands::versions::rename_version,
             commands::versions::copy_version,
+            commands::versions::repair_version,
+            commands::versions::version_delete_info,
+            commands::versions::delete_version,
             commands::accounts::list_accounts,
             commands::accounts::add_offline_account,
             commands::accounts::rename_offline_account,

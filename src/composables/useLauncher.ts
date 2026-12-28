@@ -8,14 +8,17 @@ import { useSettingsStore } from "../stores/settings";
 import { playLaunchSound } from "../buttons";
 import { t } from "../i18n";
 
+// 选中的版本所有地方共用一份：首页下拉框里换了版本，Ctrl+Enter 启动的也要是它
+const selected = ref("");
+/** 已经跟过的「上次启动的版本」：它变了才切过去，用户之后自己换的选择不会被改回来 */
+let followed: string | null = null;
+
 export function useLauncher() {
   const versions = useVersionsStore();
   const accounts = useAccountsStore();
   const game = useGameStore();
   const settings = useSettingsStore();
   const router = useRouter();
-
-  const selected = ref("");
 
   /** 最近玩过的在前，没玩过的按发布时间 */
   const byRecent = computed(() =>
@@ -25,11 +28,16 @@ export function useLauncher() {
 
   // 默认选上次启动的版本
   watch(
-    () => [versions.installed.length, settings.settings?.lastVersion] as const,
+    () => [versions.installed, settings.settings?.lastVersion] as const,
     () => {
-      if (selected.value && versions.installed.some((v) => v.id === selected.value)) return;
+      const has = (id: string) => versions.installed.some((v) => v.id === id);
       const last = settings.settings?.lastVersion;
-      selected.value = (last && versions.installed.some((v) => v.id === last) ? last : byRecent.value[0]?.id) ?? "";
+      if (last && last !== followed && has(last)) {
+        followed = last;
+        selected.value = last;
+      } else if (!selected.value || !has(selected.value)) {
+        selected.value = (last && has(last) ? last : byRecent.value[0]?.id) ?? "";
+      }
     },
     { immediate: true },
   );

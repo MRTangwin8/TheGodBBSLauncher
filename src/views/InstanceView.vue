@@ -96,9 +96,16 @@ async function saveSettings() {
   if (!form.value) return;
   saving.value = true;
   message.value = null;
+  const oldDir = info.value?.gameDir;
   try {
     info.value = await api.instanceSave(id.value, { ...form.value, javaPath: form.value.javaPath || null });
     form.value = { ...info.value.settings };
+    // 开关版本隔离会换游戏目录：之前读的模组、存档列表是旧目录的，切过去时重新读
+    if (info.value.gameDir !== oldDir) {
+      mods.value = null;
+      updates.value = null;
+      worlds.value = null;
+    }
     message.value = { ok: true, text: running.value ? t("instance.savedNext") : t("instance.saved") };
   } catch (e) {
     fail(e);

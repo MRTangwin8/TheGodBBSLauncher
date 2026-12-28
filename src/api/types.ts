@@ -278,6 +278,16 @@ export interface LaunchResult {
   runId: string;
   versionId: string;
   player: string;
+  /** 登录服务器连不上，用上次的登录信息离线启动的 */
+  offline: boolean;
+}
+
+/** 删除版本前要告诉用户的信息 */
+export interface DeleteInfo {
+  worlds: number;
+  backups: number;
+  bytes: number;
+  dependents: string[];
 }
 
 export interface GameLog {

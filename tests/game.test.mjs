@@ -67,6 +67,7 @@ function setup() {
         return job;
       },
       dismiss: (versionId) => { dismissed.push(versionId); },
+      loadInstalled: async () => { bridge.reloads = (bridge.reloads ?? 0) + 1; },
     },
   };
   globalThis.__gameTestBridge = bridge;
@@ -179,6 +180,33 @@ test("failed launches discard buffered events and allow another launch", async (
   assert.equal(await store.launch("test-version"), true);
   assert.equal(store.runs.run.status, "running");
   assert.deepEqual(store.runs.run.lines, []);
+});
+
+test("a crash is flagged once, normal and killed exits are not, and play time is refreshed", async () => {
+  const { store, bridge, pending } = setup();
+  const launching = store.launch("test-version");
+  pending.resolve(result());
+  await launching;
+  bridge.exit(exit("run", { code: 1, normal: false }));
+  assert.equal(store.crashed, "run");
+  assert.equal(bridge.reloads, 1);
+  store.clear("run");
+  assert.equal(store.crashed, null);
+  for (const [id, patch] of [["ok", { code: 0, normal: true }], ["killed", { code: null, killed: true, normal: false }]]) {
+    bridge.launchGame = async () => result(id);
+    await store.launch("test-version");
+    bridge.exit(exit(id, patch));
+    assert.equal(store.crashed, null, id);
+  }
+});
+
+test("a cancelled launch is not reported as an error", async () => {
+  const { store, pending, jobs } = setup();
+  const launching = store.launch("test-version");
+  jobs[0].cancelling = true;
+  pending.reject("cancelled");
+  assert.equal(await launching, false);
+  assert.equal(store.error, null);
 });
 
 test("does not accept a second concurrent launch", async () => {

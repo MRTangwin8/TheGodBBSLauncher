@@ -10,7 +10,7 @@ use crate::engine::download::{DownloadTask, Downloader};
 use crate::engine::install::{validate_version_name, GameDir, Stage};
 use crate::engine::instance::{self, InstanceConfig, ModpackOrigin};
 use crate::engine::modpack::export::{self, ExportEntry, ExportEnv, ExportOptions, ExportSummary};
-use crate::engine::modpack::{Modpack, ModpackInfo};
+use crate::engine::modpack::{pending, Modpack, ModpackInfo};
 use crate::engine::resources::compat::GameEnv;
 use crate::engine::resources::{local, ResourceApi, ResourceKind, ResourceSource, ResourceVersion};
 use crate::engine::{Error, Result};
@@ -102,14 +102,29 @@ async fn import_into(app: &AppHandle, state: &AppState, job_id: &str, game: &Gam
     let id = install_game(state, report.clone(), &info.mc, loader_id.as_ref().map(|(k, v)| (*k, v.as_str())), Some(name)).await?;
 
     // 只有 install_game 成功创建了独立实例，才有权清理它。安装前失败或重名时不能删目录。
-    let result = populate_instance(state, game, &id, pack, report).await;
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(game.versions().join(&id));
+    let dir = game.versions().join(&id);
+    if let Err(e) = prepare_instance(state, game, &id, pack).await {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    // 下载模组：有文件失败时版本留着（已经下好的不白费），清单也留着，之后可以「继续安装」；
+    // 用户自己点的取消才整个删掉
+    let result = download_pack_files(state, &dir, report).await;
+    if crate::engine::cancel::check().is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
     result.map(|_| id)
 }
 
-async fn populate_instance(state: &AppState, game: &GameDir, id: &str, pack: Modpack, report: super::loaders::ReportFn) -> Result<()> {
+async fn download_pack_files(state: &AppState, dir: &std::path::Path, report: super::loaders::ReportFn) -> Result<()> {
+    let settings = state.settings.read().await.clone();
+    let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
+        .with_curseforge_key(Some(&settings.curseforge_api_key));
+    pending::resume(&downloader, dir, Arc::new(move |p| report(Stage::Files, p))).await.map(drop)
+}
+
+/// 写实例设置、解压包内文件、记下要下载的模组清单
+async fn prepare_instance(state: &AppState, game: &GameDir, id: &str, pack: Modpack) -> Result<()> {
     let info = &pack.info;
     // 2. 实例设置：整合包必须隔离
     instance::save(
@@ -126,32 +141,15 @@ async fn populate_instance(state: &AppState, game: &GameDir, id: &str, pack: Mod
     )?;
     let dir = game.versions().join(id);
 
-    // 3. 下载整合包里引用的文件
-    let (files, warnings) = pack.files(&api(state).await).await?;
-    let settings = state.settings.read().await.clone();
-    let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
-        .with_curseforge_key(Some(&settings.curseforge_api_key));
-    let tasks: Vec<DownloadTask> = files
-        .into_iter()
-        .map(|f| DownloadTask {
-            url: f.url,
-            path: f.path.split('/').fold(dir.clone(), |p, s| p.join(s)),
-            sha1: f.sha1,
-            size: (f.size > 0).then_some(f.size),
-        })
-        .collect();
-    for t in &tasks {
-        crate::engine::safepath::no_links(&dir, &t.path)?;
-    }
-    let r = report.clone();
-    let result = downloader.download_all(tasks, Arc::new(move |p| r(Stage::Files, p))).await;
-    if let Some(f) = result.failed.first() {
-        return Err(Error::Other(format!("整合包有 {} 个文件下载失败，例如 {}：{}", result.failed.len(), f.path, f.reason)));
-    }
+    let (mut files, warnings) = pack.files(&api(state).await).await?;
 
-    // 4. 包内自带的文件（配置、脚本等）
+    // 3. 包内自带的文件（配置、脚本等）
     let (d, cancel) = (dir.clone(), crate::engine::cancel::current());
     tokio::task::spawn_blocking(move || pack.extract_overrides_with(&d, cancel.as_ref())).await.map_err(|e| Error::Other(e.to_string()))??;
+
+    // 4. 要下载的文件先记成清单。包里已经自带的以自带的为准，不下载
+    files.retain(|f| crate::engine::safepath::join(&dir, &f.path).is_some_and(|p| !p.exists()));
+    pending::save(&dir, &files)?;
 
     if !warnings.is_empty() {
         // 不致命的问题写进实例目录，方便排查

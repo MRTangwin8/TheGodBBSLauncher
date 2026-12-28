@@ -10,6 +10,7 @@ import PixelIcon from "../PixelIcon.vue";
 import QuickButtons from "./QuickButtons.vue";
 import NoticeBoard from "./NoticeBoard.vue";
 import { useButtons } from "../../buttons";
+import { confirmKill } from "../../composables/killGame";
 import { errText, t } from "../../i18n";
 
 const { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, versions, accounts, game, router } = useLauncher();
@@ -82,7 +83,7 @@ function openFolder() {
               <span class="launch-title">{{ $t("shell.gameRunning") }}</span>
               <span class="launch-sub">{{ $t("launchHome.viewLog") }}</span>
             </button>
-            <a class="stop" @click="game.kill(runningRun.runId)">{{ $t("launchHome.kill") }}</a>
+            <a class="stop" @click="confirmKill(runningRun.runId)">{{ $t("launchHome.kill") }}</a>
           </template>
           <button v-else class="launch" :class="launchClass" :style="launchStyle" :disabled="!!game.launching" @click="launch()">
             <PixelIcon v-if="!launchingThis" name="play" :size="22" />

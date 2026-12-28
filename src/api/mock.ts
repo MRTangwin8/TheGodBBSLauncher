@@ -349,6 +349,19 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       installed.push({ ...src, id: String(args!.newName), playTimeSecs: 0, lastPlayed: null });
       return args!.newName;
     },
+    rename_version: () => {
+      const v = installed.find((x) => x.id === args!.id);
+      if (v) v.id = String(args!.newName);
+      if (settings.lastVersion === args!.id) settings.lastVersion = String(args!.newName);
+    },
+    version_delete_info: () => ({ worlds: args!.id === "1.21.1" ? 0 : 2, backups: 1, bytes: 734003200, dependents: installed.filter((v) => v.inheritsFrom === args!.id).map((v) => v.id) }),
+    delete_version: () => void installed.splice(0, installed.length, ...installed.filter((v) => v.id !== args!.id)),
+    repair_version: () => {
+      const v = installed.find((x) => x.id === args!.id);
+      if (v) v.incomplete = false;
+      return { total: 4210, downloaded: 3, skipped: 4207, failed: [] };
+    },
+    close_answer: () => undefined,
     list_optifine: () => [
       { type: "HD_U", patch: "J1", forge: "Forge 52.0.16", preview: false },
       { type: "HD_U", patch: "I9", forge: null, preview: false },

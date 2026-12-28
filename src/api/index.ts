@@ -4,6 +4,7 @@ import type {
   Account,
   AccountList,
   CrashAnalysis,
+  DeleteInfo,
   DeviceCode,
   DirStats,
   DownloadReport,
@@ -191,6 +192,13 @@ export const api = {
   mpHost: () => call<MpState>("mp_host"),
   mpJoin: (room: string) => call<MpState>("mp_join", { room }),
   mpLeave: () => call<void>("mp_leave"),
+  /** 补全（重新校验）任意已安装的版本，包括加载器和整合包 */
+  repairVersion: (id: string) => call<DownloadReport>("repair_version", { id }),
+  versionDeleteInfo: (id: string) => call<DeleteInfo>("version_delete_info", { id }),
+  /** 默认移到回收站；permanent = 彻底删除 */
+  deleteVersion: (id: string, permanent: boolean) => call<void>("delete_version", { id, permanent }),
+  /** 回答「还有任务，确定要关闭吗」 */
+  closeAnswer: (close: boolean) => call<void>("close_answer", { close }),
 };
 
 export const onInstallProgress = (cb: (p: InstallProgress) => void) => on("install-progress", cb);
@@ -201,3 +209,5 @@ export const onGameExit = (cb: (p: GameExit) => void) => on("game-exit", cb);
 export const onMultiplayerState = (cb: (p: MpState) => void) => on("multiplayer-state", cb);
 /** 启动器已经开着时又从桌面快捷方式打开：要启动的版本 id */
 export const onLaunchRequest = (cb: (versionId: string) => void) => on("launch-request", cb);
+/** 有任务在跑时用户点了关闭窗口，后端先拦下等界面确认 */
+export const onCloseRequested = (cb: () => void) => on("close-requested", cb);

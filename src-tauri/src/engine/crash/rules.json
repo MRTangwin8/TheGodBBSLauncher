@@ -8,7 +8,8 @@
       "priority": 90,
       "patterns": [
         "UnsupportedClassVersionError.*?class file version (?P<classver>\\d+)",
-        "has been compiled by a more recent version of the Java Runtime \\(class file version (?P<classver>\\d+)"
+        "has been compiled by a more recent version of the Java Runtime \\(class file version (?P<classver>\\d+)",
+        "Unsupported major\\.minor version (?P<classver>\\d+)"
       ],
       "description": "游戏或某个模组需要更高版本的 Java（至少 Java {java}），当前使用的 Java 太旧了。",
       "solutions": [
@@ -23,7 +24,6 @@
       "priority": 90,
       "patterns": [
         "ClassLoaders\\$AppClassLoader cannot be cast to (?:class )?java\\.net\\.URLClassLoader",
-        "Unsupported class file major version (?P<classver>\\d+)",
         "java\\.lang\\.NoSuchFieldException: ucp",
         "sun\\.misc\\.Unsafe\\.defineClass"
       ],
@@ -31,6 +31,35 @@
       "solutions": [
         "在「设置 → Java」里选择「自动选择」，启动器会自动下载 Mojang 官方的 Java 8",
         "如果手动指定过 Java，请换成 Java 8（1.8.0_xxx）"
+      ]
+    },
+    {
+      "id": "java-too-new",
+      "title": "Java 版本太高，加载器或模组不认识",
+      "severity": "error",
+      "priority": 88,
+      "patterns": [
+        "Unsupported class file major version (?P<classver>\\d+)"
+      ],
+      "description": "当前的 Java（或者某个模组）是按 Java {java} 来的，这个版本的加载器不认识这么新的格式。",
+      "solutions": [
+        "在「设置 → Java」里选择「自动选择」，启动器会用这个 Minecraft 版本要求的 Java（1.16.5 及以前是 8，1.18 ~ 1.20.4 是 17，1.20.5 起是 21）",
+        "给这个版本单独指定过 Java 的，去「版本管理 → 管理」里改回跟随全局",
+        "如果 Java 没问题，就是最近加的模组需要更新的游戏版本，换成对应版本的模组"
+      ]
+    },
+    {
+      "id": "jvm-multiple-gc",
+      "title": "JVM 参数里指定了多个垃圾回收器",
+      "severity": "error",
+      "priority": 96,
+      "patterns": [
+        "Multiple garbage collectors selected",
+        "Conflicting collector combinations in option list"
+      ],
+      "description": "同时写了两个 -XX:+Use…GC 参数，Java 不知道用哪个，直接拒绝启动。",
+      "solutions": [
+        "检查「设置 → JVM 参数」和这个版本自己的 JVM 参数，只留一个 -XX:+Use…GC，或者都删掉用默认的"
       ]
     },
     {

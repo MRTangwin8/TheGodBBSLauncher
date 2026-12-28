@@ -126,7 +126,8 @@ fn main_class(jar: &Path) -> Result<String> {
 
 // ---------- 安装 ----------
 
-pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, id: &str) -> Result<String> {
+/// 装成版本 `target`（目录已经由 `loader::install` 独占新建好）
+pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, id: &str, target: &str) -> Result<()> {
     let name = match kind {
         LoaderKind::NeoForge => format!("neoforge-{id}-installer.jar"),
         _ => format!("forge-{id}-installer.jar"),
@@ -155,9 +156,9 @@ pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, id: &s
     let profile: Value = serde_json::from_slice(&profile_bytes)?;
 
     if profile.get("versionInfo").is_some() {
-        install_legacy(ctx, mc, &installer, &profile).await
+        install_legacy(ctx, mc, &installer, &profile, target).await
     } else {
-        install_modern(ctx, mc, &installer, &profile).await
+        install_modern(ctx, mc, &installer, &profile, target).await
     }
 }
 
@@ -176,9 +177,8 @@ async fn download_libraries(ctx: &LoaderContext<'_>, libraries: Vec<Library>) ->
     }
 }
 
-async fn install_legacy(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, profile: &Value) -> Result<String> {
+async fn install_legacy(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, profile: &Value, target: &str) -> Result<()> {
     let mut info = profile["versionInfo"].clone();
-    let id = info["id"].as_str().ok_or_else(|| Error::Other("versionInfo 缺少 id".into()))?.to_string();
     // 很老的安装器没写继承关系
     if info.get("inheritsFrom").is_none() {
         info["inheritsFrom"] = Value::String(mc.to_string());
@@ -186,10 +186,6 @@ async fn install_legacy(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, pro
     if info.get("jar").is_none() {
         info["jar"] = Value::String(mc.to_string());
     }
-    let json_path = ctx.game.version_json(&id);
-    std::fs::create_dir_all(json_path.parent().expect("版本目录"))?;
-    std::fs::write(&json_path, serde_json::to_string_pretty(&info)?)?;
-
     // universal jar 在安装器根目录，放到 libraries 对应的 maven 路径
     let install = &profile["install"];
     if let (Some(file), Some(coord)) = (install["filePath"].as_str(), install["path"].as_str()) {
@@ -202,7 +198,7 @@ async fn install_legacy(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, pro
 
     let libs: Vec<Library> = serde_json::from_value(info["libraries"].clone())?;
     download_libraries(ctx, libs).await?;
-    Ok(id)
+    super::write_version_json(ctx.game, target, &info.to_string())
 }
 
 #[derive(Deserialize)]
@@ -218,12 +214,21 @@ struct Processor {
     sides: Option<Vec<String>>,
 }
 
-async fn install_modern(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, profile: &Value) -> Result<String> {
+/// 安装器的临时文件夹，成功失败都清掉
+struct TmpDir(PathBuf);
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn install_modern(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, profile: &Value, target: &str) -> Result<()> {
     let game = ctx.game;
     let libs_dir = game.libraries();
     let json_name = profile["json"].as_str().unwrap_or("/version.json").to_string();
     let tmp = game.root.join(".installers").join(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp)?;
+    let _tmp_guard = TmpDir(tmp.clone());
 
     let mut profile_libs: Vec<Library> = serde_json::from_value(profile["libraries"].clone()).unwrap_or_default();
     let data: HashMap<String, String> = profile["data"]
@@ -236,7 +241,6 @@ async fn install_modern(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, pro
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .ok_or_else(|| Error::Other(format!("安装器里没有 {json_name}")))?;
     let version: VersionJson = serde_json::from_str(&version_text)?;
-    let id = version.id.clone();
 
     // 从安装器里解出内嵌的 maven 库（maven/ 目录）和 data 里引用的 /xxx 文件
     let embedded: Vec<String> = version
@@ -266,13 +270,10 @@ async fn install_modern(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, pro
         .map_err(|e| Error::Other(e.to_string()))??;
     }
 
-    let json_path = game.version_json(&id);
-    std::fs::create_dir_all(json_path.parent().expect("版本目录"))?;
-    std::fs::write(&json_path, &version_text)?;
     // Forge 1.17+ 的 -DignoreList 用 ${version_name}.jar 识别原版 jar，所以按新版本 id 复制一份
     let vanilla_jar = game.version_jar(mc);
     if vanilla_jar.is_file() {
-        std::fs::copy(&vanilla_jar, game.version_jar(&id))?;
+        std::fs::copy(&vanilla_jar, game.version_jar(target))?;
     }
 
     profile_libs.extend(version.libraries.iter().cloned());
@@ -357,8 +358,7 @@ async fn install_modern(ctx: &LoaderContext<'_>, mc: &str, installer: &Path, pro
         }
     }
     (ctx.report)(Stage::Processor, Progress { total_files: total, finished_files: total, ..Default::default() });
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(id)
+    super::write_version_json(game, target, &version_text)
 }
 
 async fn outputs_ok(outputs: &[(PathBuf, String)]) -> bool {

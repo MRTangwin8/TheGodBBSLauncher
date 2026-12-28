@@ -64,6 +64,8 @@ pub struct AppState {
     pub pending_launch: std::sync::Mutex<Option<String>>,
     /// 联机（陶瓦）进程和状态轮询，用到时才启动
     pub multiplayer: Mutex<Option<multiplayer::MpSession>>,
+    /// 有任务时点了关闭，界面正在问用户要不要关，见 `settings::on_close_requested`
+    pub closing: AtomicBool,
 }
 
 /// 商店版（MSIX）往 AppData 写的文件会被重定向到应用私有目录：启动器自己读得到，
@@ -155,6 +157,7 @@ impl AppState {
             jobs: std::sync::Mutex::new(HashMap::new()),
             pending_launch: std::sync::Mutex::new(None),
             multiplayer: Mutex::new(None),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -164,6 +167,14 @@ impl AppState {
             return Err(crate::engine::Error::coded("migrating", &[], "正在迁移游戏目录，等迁移完成再操作"));
         }
         Ok(())
+    }
+
+    /// 有没有正在下载 / 安装 / 导入 / 迁移的任务（这时关掉启动器会留下半成品）
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) > 0
+            || self.migrating.load(Ordering::SeqCst)
+            || !self.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.installing.try_lock().map_or(true, |i| !i.is_empty())
     }
 
     /// 会往游戏目录写东西的长任务开头调用；返回的守卫活着期间，迁移不会开始。
@@ -188,11 +199,11 @@ impl AppState {
                 let mut cached = self.auto_source.lock().await;
                 match *cached {
                     Some(s) => s,
-                    None => {
-                        let s = mirror::fastest(&mirror::probe(&self.client).await);
-                        *cached = Some(s);
-                        s
-                    }
+                    None => match mirror::first_reachable(&self.client).await {
+                        Some(s) => *cached.insert(s),
+                        // 都连不上（多半是断网）：不记住，网络恢复后重新测
+                        None => Source::Bmclapi,
+                    },
                 }
             }
         }

@@ -68,17 +68,102 @@ async fn do_install(app: &AppHandle, state: &AppState, id: &str) -> Result<Downl
     install::install_vanilla(&downloader, &game, &entry, &Platform::current(), report).await
 }
 
+/// 这个版本正开着游戏，或者正在安装 / 补全时，不能改名、复制、删除
+async fn ensure_unused(state: &AppState, id: &str) -> Result<()> {
+    if state.games.lock().await.values().any(|g| g.version_id == id) {
+        return Err(Error::coded("install.versionRunning", &[("id", &id)], format!("「{id}」正在运行，先退出游戏")));
+    }
+    if state.installing.lock().await.contains(id) {
+        return Err(Error::coded("install.busy", &[("id", &id)], format!("{id} 已经在安装了，别急")));
+    }
+    Ok(())
+}
+
+/// 补全（修复）任意已安装的版本，包括装了加载器的和整合包
+#[tauri::command]
+pub async fn repair_version(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<DownloadReport> {
+    let _task = state.begin_task()?;
+    if !state.installing.lock().await.insert(id.clone()) {
+        return Err(Error::coded("install.busy", &[("id", &id)], format!("{id} 已经在安装了，别急")));
+    }
+    let job = state.cancellable(&id);
+    let result = job.run(do_repair(&app, &state, &id)).await;
+    state.installing.lock().await.remove(&id);
+    result
+}
+
+async fn do_repair(app: &AppHandle, state: &AppState, id: &str) -> Result<DownloadReport> {
+    let settings = state.settings.read().await.clone();
+    let game = GameDir::new(settings.game_dir.clone());
+    let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
+        .with_curseforge_key(Some(&settings.curseforge_api_key));
+    let report = super::loaders::job_reporter(app, id);
+    let platform = Platform::current();
+    match install::repair(&downloader, &game, id, &platform, report.clone()).await {
+        // 继承的原版不见了（比如被手动删掉）：先把原版装回来再补
+        Err(Error::VersionNotFound(parent)) if parent != id => {
+            let manifest = cached_manifest(state).await?;
+            let entry = manifest.find(&parent).ok_or(Error::VersionNotFound(parent))?.clone();
+            let r = install::install_vanilla(&downloader, &game, &entry, &platform, report.clone()).await?;
+            if !r.failed.is_empty() {
+                return Ok(r);
+            }
+            install::repair(&downloader, &game, id, &platform, report).await
+        }
+        r => r,
+    }
+}
+
+/// 删除前的确认框要显示的信息
+#[tauri::command]
+pub async fn version_delete_info(state: State<'_, AppState>, id: String) -> Result<install::DeleteInfo> {
+    let game = GameDir::new(state.settings.read().await.game_dir.clone());
+    tokio::task::spawn_blocking(move || install::delete_info(&game, &id)).await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+/// 删除版本，默认移到回收站；`permanent` 为 true 时彻底删除（回收站用不了、用户再次确认之后）
+#[tauri::command]
+pub async fn delete_version(state: State<'_, AppState>, id: String, permanent: bool) -> Result<()> {
+    let _task = state.begin_task()?;
+    ensure_unused(&state, &id).await?;
+    let game = GameDir::new(state.settings.read().await.game_dir.clone());
+    let target = id.clone();
+    tokio::task::spawn_blocking(move || install::delete_version(&game, &target, permanent)).await.map_err(|e| Error::Other(e.to_string()))??;
+    let mut s = state.settings.write().await;
+    if s.last_version.as_deref() == Some(id.as_str()) {
+        s.last_version = None;
+        crate::config::save(&state.config_path, &s)?;
+    }
+    Ok(())
+}
+
 /// 重命名已安装的版本（整个文件夹一起改名）
 #[tauri::command]
 pub async fn rename_version(state: State<'_, AppState>, id: String, new_name: String) -> Result<()> {
+    state.ensure_not_migrating()?;
+    ensure_unused(&state, &id).await?;
     let game = GameDir::new(state.settings.read().await.game_dir.clone());
-    install::rename_version(&game, &id, new_name.trim())
+    let new_name = new_name.trim();
+    install::rename_version(&game, &id, new_name)?;
+    // 「上次启动的版本」和首页快捷按钮里记的名字跟着改，不然按钮就失效了
+    let mut s = state.settings.write().await;
+    let before = s.clone();
+    if s.last_version.as_deref() == Some(id.as_str()) {
+        s.last_version = Some(new_name.to_string());
+    }
+    s.buttons.rename_version(&id, new_name);
+    if *s != before {
+        crate::config::save(&state.config_path, &s)?;
+    }
+    Ok(())
 }
 
 /// 复制一个已安装的版本（版本隔离时连模组、存档一起），返回新版本 id
 #[tauri::command]
 pub async fn copy_version(state: State<'_, AppState>, id: String, new_name: String) -> Result<String> {
     let _task = state.begin_task()?;
+    // 游戏开着时存档写了一半，复制出来可能是坏的
+    ensure_unused(&state, &id).await?;
     let game = GameDir::new(state.settings.read().await.game_dir.clone());
     let new_name = new_name.trim().to_string();
     let n = new_name.clone();

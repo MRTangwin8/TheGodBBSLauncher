@@ -46,7 +46,11 @@ pub async fn resolve_server(client: &reqwest::Client, input: &str) -> Result<Ser
     let url = url.trim_end_matches('/').to_string();
     // 之后密码会发到这个地址，明文 http 只允许本机调试用
     ensure_secure(&url)?;
-    let metadata = client.get(&url).send().await?.text().await?;
+    let resp = client.get(&url).send().await?;
+    if let Some(e) = Error::auth_unavailable(resp.status().as_u16()) {
+        return Err(e);
+    }
+    let metadata = resp.text().await?;
     let v: Value = serde_json::from_str(&metadata)
         .map_err(|_| Error::coded("auth.notYgg", &[], "这个地址不是 Yggdrasil 认证服务器"))?;
     if v.get("meta").is_none() {
@@ -57,6 +61,28 @@ pub async fn resolve_server(client: &reqwest::Client, input: &str) -> Result<Ser
         api_root: url,
         metadata,
     })
+}
+
+/// 启动时用的服务器信息。连不上时（`offline` 或临时故障）用上次成功时存下的，都没有返回 None
+pub async fn server_for_launch(client: &reqwest::Client, cache_dir: &Path, api_root: &str, offline: bool) -> Result<Option<ServerInfo>> {
+    use sha1::{Digest, Sha1};
+    let file = cache_dir.join(format!("{}.json", hex::encode(Sha1::digest(api_root.as_bytes()))));
+    if !offline {
+        match resolve_server(client, api_root).await {
+            Ok(info) => {
+                let _ = crate::engine::fsutil::write_atomic(&file, &info.metadata);
+                return Ok(Some(info));
+            }
+            Err(e) if e.is_transient() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(v) = crate::engine::fsutil::read_json::<Value>(&file) else { return Ok(None) };
+    Ok(Some(ServerInfo {
+        name: v["meta"]["serverName"].as_str().unwrap_or("外置登录").to_string(),
+        api_root: api_root.to_string(),
+        metadata: v.to_string(),
+    }))
 }
 
 fn ensure_secure(url: &str) -> Result<()> {
@@ -72,6 +98,9 @@ fn ensure_secure(url: &str) -> Result<()> {
 async fn post(client: &reqwest::Client, url: String, body: Value) -> Result<(u16, Value)> {
     let resp = client.post(url).json(&body).send().await?;
     let status = resp.status().as_u16();
+    if let Some(e) = Error::auth_unavailable(status) {
+        return Err(e);
+    }
     let text = resp.text().await?;
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
@@ -170,7 +199,25 @@ pub async fn ensure_injector(downloader: &Downloader, client: &reqwest::Client, 
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_secure;
+    use super::{ensure_secure, ensure_valid, server_for_launch};
+    use crate::engine::auth::Secret;
+
+    #[tokio::test]
+    async fn unreachable_server_is_transient_and_uses_the_saved_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 端口 1 上没有服务，一定连不上
+        let api = "http://127.0.0.1:1/api";
+        let err = ensure_valid(&client, api, &Secret::default()).await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert!(server_for_launch(&client, dir.path(), api, false).await.unwrap().is_none());
+        use sha1::{Digest, Sha1};
+        let file = dir.path().join(format!("{}.json", hex::encode(Sha1::digest(api.as_bytes()))));
+        std::fs::write(file, r#"{"meta": {"serverName": "皮肤站"}}"#).unwrap();
+        for offline in [true, false] {
+            assert_eq!(server_for_launch(&client, dir.path(), api, offline).await.unwrap().unwrap().name, "皮肤站");
+        }
+    }
 
     #[test]
     fn password_only_over_https() {

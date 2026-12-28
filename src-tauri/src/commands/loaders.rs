@@ -177,10 +177,19 @@ async fn do_install_optifine(
     match forge {
         Some(forge_id) => {
             let id = install_game(state, report.clone(), mc, Some((LoaderKind::Forge, forge_id)), name).await?;
-            let jar = optifine::download(&downloader, &cache, mc, of, Arc::new(move |p| r(Stage::Loader, p))).await?;
-            let mods = crate::engine::instance::game_dir(&game, &id, isolate).join("mods");
-            std::fs::create_dir_all(&mods)?;
-            std::fs::copy(&jar, mods.join(of.jar_name(mc)))?;
+            let added = async {
+                let jar = optifine::download(&downloader, &cache, mc, of, Arc::new(move |p| r(Stage::Loader, p))).await?;
+                let mods = crate::engine::instance::game_dir(&game, &id, isolate).join("mods");
+                std::fs::create_dir_all(&mods)?;
+                std::fs::copy(&jar, mods.join(of.jar_name(mc)))?;
+                Ok(())
+            }
+            .await;
+            // OptiFine 没装上：刚新建的 Forge 版本也不留，免得名字带 OptiFine 却没有它
+            if let Err(e) = added {
+                let _ = std::fs::remove_dir_all(game.versions().join(&id));
+                return Err(e);
+            }
             Ok(id)
         }
         None => {

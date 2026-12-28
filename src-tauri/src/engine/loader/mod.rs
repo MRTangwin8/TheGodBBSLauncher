@@ -61,15 +61,42 @@ pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, loader
     }
     let name = name.map(str::to_string).unwrap_or_else(|| default_version_name(kind, mc, loader_id));
     crate::engine::install::validate_version_name(&name)?;
-    if ctx.game.versions().join(&name).exists() {
-        return Err(Error::coded("install.nameTaken", &[("name", &name)], format!("已经有名为「{name}」的版本了，换个名字吧")));
-    }
-    let installed = match kind {
-        LoaderKind::Fabric | LoaderKind::Quilt => fabric::install(ctx, kind, mc, loader_id).await?,
-        LoaderKind::Forge | LoaderKind::NeoForge => forge::install(ctx, kind, mc, loader_id).await?,
+    // 目录必须是这次新建的：绝不碰已有的版本文件夹（里面可能有存档）。装不成就整个删掉，不留半成品
+    let dir = create_version_dir(ctx.game, &name)?;
+    let result = match kind {
+        LoaderKind::Fabric | LoaderKind::Quilt => fabric::install(ctx, kind, mc, loader_id, &name).await,
+        LoaderKind::Forge | LoaderKind::NeoForge => forge::install(ctx, kind, mc, loader_id, &name).await,
     };
-    crate::engine::install::rename_version(ctx.game, &installed, &name)?;
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    crate::engine::install::mark_complete(ctx.game, &name);
     Ok(name)
+}
+
+/// 独占新建 versions/<name>/，已经存在就报重名。
+/// 例外：装到一半启动器被关掉留下的文件夹（有「没装完」标记、还没有版本 json，所以从没启动过）直接清掉重来
+fn create_version_dir(game: &GameDir, name: &str) -> Result<PathBuf> {
+    let dir = game.versions().join(name);
+    std::fs::create_dir_all(game.versions())?;
+    if crate::engine::install::is_marked_incomplete(game, name) && !game.version_json(name).exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Error::coded("install.nameTaken", &[("name", &name)], format!("已经有名为「{name}」的版本了，换个名字吧")),
+        _ => e.into(),
+    })?;
+    crate::engine::install::mark_incomplete(game, name);
+    Ok(dir)
+}
+
+/// 写版本 json，id 改成实际的版本名。最后一步才写：有 json 才会出现在版本列表里
+fn write_version_json(game: &GameDir, name: &str, text: &str) -> Result<()> {
+    let mut v: serde_json::Value = serde_json::from_str(text)?;
+    v["id"] = serde_json::Value::String(name.to_string());
+    std::fs::write(game.version_json(name), serde_json::to_string_pretty(&v)?)?;
+    Ok(())
 }
 
 /// 拉取文本，按镜像顺序回退
@@ -166,6 +193,25 @@ pub fn default_version_name(kind: LoaderKind, mc: &str, loader_id: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_takes_over_an_existing_version_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = GameDir::new(dir.path());
+        let old = game.versions().join("fabric-loader-0.16.9-1.21.1");
+        std::fs::create_dir_all(old.join("saves/World")).unwrap();
+        assert!(create_version_dir(&game, "fabric-loader-0.16.9-1.21.1").is_err());
+        assert!(old.join("saves/World").is_dir());
+
+        let new = create_version_dir(&game, "Pack").unwrap();
+        assert!(crate::engine::install::is_marked_incomplete(&game, "Pack"));
+        std::fs::write(new.join("left.jar"), "x").unwrap();
+        create_version_dir(&game, "Pack").expect("上次装到一半留下的可以重来");
+        assert!(!new.join("left.jar").exists());
+        write_version_json(&game, "Pack", r#"{"id": "fabric-loader-x", "inheritsFrom": "1.21.1"}"#).unwrap();
+        assert!(create_version_dir(&game, "Pack").is_err(), "有版本 json 的不能清");
+        assert!(std::fs::read_to_string(game.version_json("Pack")).unwrap().contains("\"Pack\""));
+    }
 
     #[test]
     fn parses_maven_metadata() {

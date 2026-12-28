@@ -8,6 +8,7 @@ import { errText, t } from "../i18n";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { inTauri } from "../api";
 import { ask } from "../utils";
+import { confirmKill } from "../composables/killGame";
 
 const game = useGameStore();
 
@@ -144,7 +145,7 @@ const exitText = computed(() => {
         <input v-model="filter" class="input" :placeholder="$t('log.filter')" />
         <button class="btn" @click="copyAll">{{ $t("log.copyAll") }}</button>
         <button class="btn" :disabled="sharing || !run.lines.length" @click="share">{{ sharing ? $t("log.sharing") : $t("log.share") }}</button>
-        <button v-if="run.status === 'running'" class="btn" @click="game.kill(run.runId)">{{ $t("launchHome.kill") }}</button>
+        <button v-if="run.status === 'running'" class="btn" @click="confirmKill(run.runId)">{{ $t("launchHome.kill") }}</button>
         <button v-else class="btn" @click="game.clear(run.runId)">{{ $t("progress.dismiss") }}</button>
       </div>
       <div v-if="shared?.runId === run.runId" class="share-row">
@@ -152,6 +153,7 @@ const exitText = computed(() => {
         <a @click="copyText(shared.url)">{{ $t("mp.copy") }}</a>
       </div>
       <div v-else-if="shareError" class="share-row error-text">{{ shareError }}</div>
+      <div v-if="run.offline" class="share-row">{{ $t("common.modTip") }}{{ $t("launch.offline") }}</div>
       <CrashPanel v-if="run.analysis" :analysis="run.analysis" :title="$t('log.crashTitle')" />
       <div ref="box" class="log" @scroll="onScroll">
         <div v-for="l in lines" :key="l.n" :class="levelClass(l.text)">{{ l.text }}</div>

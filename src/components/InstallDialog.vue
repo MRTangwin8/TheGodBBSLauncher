@@ -61,6 +61,7 @@ watch(kind, async (k) => {
   error.value = null;
   list.value = [];
   selected.value = "";
+  loading.value = false;
   if (k === "optifine") {
     await loadOptifine();
     return;
@@ -71,13 +72,16 @@ watch(kind, async (k) => {
   } else {
     loading.value = true;
     try {
-      list.value = await api.listLoaderVersions(k, props.mc);
-      cache.set(k, list.value);
+      const got = await api.listLoaderVersions(k, props.mc);
+      cache.set(k, got);
+      // 等的时候切到了别的加载器：结果只进缓存，不能显示在那边
+      if (kind.value !== k) return;
+      list.value = got;
     } catch (e) {
+      if (kind.value !== k) return;
       error.value = errText(e);
-    } finally {
-      loading.value = false;
     }
+    loading.value = false;
   }
   selected.value = (list.value.find((v) => v.stable) ?? list.value[0])?.id ?? "";
 });

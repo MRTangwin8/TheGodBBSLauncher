@@ -84,7 +84,6 @@ pub enum Stage {
 
 pub type ReportFn = Arc<dyn Fn(Stage, Progress) + Send + Sync>;
 
-/// 安装（或补全）一个原版版本。已存在且校验通过的文件会被跳过，所以重复调用就是"补全文件"。
 /// 安装 / 补全开始时在版本目录里放这个文件，全部文件到齐才删；还在就说明上次没装完（取消、断网、关了启动器）
 const INCOMPLETE_MARK: &str = ".installing";
 
@@ -97,6 +96,69 @@ pub fn mark_complete(game: &GameDir, id: &str) {
     let _ = std::fs::remove_file(game.versions().join(id).join(INCOMPLETE_MARK));
 }
 
+pub fn is_marked_incomplete(game: &GameDir, id: &str) -> bool {
+    game.versions().join(id).join(INCOMPLETE_MARK).exists()
+}
+
+/// 补全（修复）任意一个已安装的版本：沿 inheritsFrom 把整条链的文件都重新校验一遍，缺的、坏的重新下载，
+/// 整合包没下完的模组也接着下。加载器安装时在本地生成的库没有下载地址，缺了只能重装加载器
+pub async fn repair(downloader: &Downloader, game: &GameDir, id: &str, platform: &Platform, report: ReportFn) -> Result<DownloadReport> {
+    let stage_fn = |stage: Stage| -> Arc<dyn Fn(Progress) + Send + Sync> {
+        let report = report.clone();
+        Arc::new(move |p| report(stage, p))
+    };
+    let version = VersionJson::resolve(&game.versions(), id).await?;
+    if let Some(path) = missing_local_library(game, &version, platform) {
+        return Err(Error::coded(
+            "install.localLibs",
+            &[("path", &path.display())],
+            format!("缺少加载器安装时生成的文件，补全不了，请重新安装这个加载器：{}", path.display()),
+        ));
+    }
+    let asset_index = match &version.asset_index {
+        Some(idx) => {
+            let path = game.asset_index(&idx.id);
+            let task = DownloadTask { url: idx.url.clone(), path: path.clone(), sha1: idx.sha1.clone(), size: idx.size };
+            ensure_ok(&downloader.download_all(vec![task], stage_fn(Stage::AssetIndex)).await)?;
+            Some(serde_json::from_str::<AssetIndex>(&tokio::fs::read_to_string(&path).await?)?)
+        }
+        None => None,
+    };
+    let mut result = downloader.download_all(collect_tasks(game, &version, asset_index.as_ref(), platform), stage_fn(Stage::Files)).await;
+    if !result.failed.is_empty() {
+        return Ok(result);
+    }
+    let pack = crate::engine::modpack::pending::resume(downloader, &game.versions().join(id), stage_fn(Stage::Files)).await?;
+    result.total += pack.total;
+    result.downloaded += pack.downloaded;
+    result.skipped += pack.skipped;
+    mark_chain_complete(game, id).await;
+    Ok(result)
+}
+
+/// 没有下载地址（安装加载器时在本地生成）的库里缺的第一个
+fn missing_local_library(game: &GameDir, version: &VersionJson, platform: &Platform) -> Option<PathBuf> {
+    version
+        .libraries
+        .iter()
+        .filter(|l| l.is_allowed(platform) && l.artifact().is_none())
+        .filter_map(|l| l.artifact_path())
+        .map(|p| join_rel(&game.libraries(), &p))
+        .find(|p| !p.is_file())
+}
+
+/// 整条继承链的文件都齐了：去掉每一级的「没装完」标记
+pub async fn mark_chain_complete(game: &GameDir, id: &str) {
+    let mut next = Some(id.to_string());
+    for _ in 0..8 {
+        let Some(cur) = next.filter(|c| crate::engine::safepath::name_ok(c)) else { return };
+        mark_complete(game, &cur);
+        let text = tokio::fs::read_to_string(game.version_json(&cur)).await.unwrap_or_default();
+        next = serde_json::from_str::<VersionJson>(&text).ok().and_then(|v| v.inherits_from);
+    }
+}
+
+/// 安装（或补全）一个原版版本。已存在且校验通过的文件会被跳过，所以重复调用就是"补全文件"。
 pub async fn install_vanilla(
     downloader: &Downloader,
     game: &GameDir,
@@ -232,21 +294,12 @@ pub fn rename_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
         return Err(Error::Other(format!("已经有名为「{new}」的版本了")));
     }
     // 被别的版本继承时改名会把它们弄坏
-    if let Ok(entries) = std::fs::read_dir(game.versions()) {
-        for e in entries.flatten() {
-            let id = e.file_name().to_string_lossy().to_string();
-            if id == old {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(game.version_json(&id)) else { continue };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-            if v["inheritsFrom"].as_str() == Some(old) {
-                return Err(Error::Other(format!("版本「{id}」依赖「{old}」，不能改名")));
-            }
-        }
+    if let Some(id) = dependents(game, old).first() {
+        return Err(Error::Other(format!("版本「{id}」依赖「{old}」，不能改名")));
     }
     let old_json = game.version_json(old);
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&old_json).map_err(|_| Error::VersionNotFound(old.into()))?)?;
+    remember_mc_version(game, old, &mut v);
     std::fs::rename(game.versions().join(old), game.versions().join(new))?;
     let dir = game.versions().join(new);
     v["id"] = serde_json::Value::String(new.to_string());
@@ -259,8 +312,93 @@ pub fn rename_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+/// 原版改名 / 复制后，id 不再是 MC 版本号了：把真正的版本号记在 json 里（`base_minecraft_version` 优先读它），
+/// 不然资源中心、进服参数、整合包导出都会把新名字当成 MC 版本
+fn remember_mc_version(game: &GameDir, old: &str, v: &mut serde_json::Value) {
+    use crate::engine::meta::version::{vanilla_mc_version, MC_VERSION_KEY};
+    if v["inheritsFrom"].is_string() || v[MC_VERSION_KEY].is_string() {
+        return;
+    }
+    v[MC_VERSION_KEY] = serde_json::Value::String(vanilla_mc_version(old, &game.version_jar(old)));
+}
+
+/// 直接继承 `id` 的版本
+pub fn dependents(game: &GameDir, id: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(game.versions()) else { return Vec::new() };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|other| other != id)
+        .filter(|other| {
+            std::fs::read_to_string(game.version_json(other))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .is_some_and(|v| v["inheritsFrom"].as_str() == Some(id))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// 删除版本前给用户看的信息：里面有多少存档、多大、有没有别的版本依赖它
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteInfo {
+    /// 版本文件夹里的存档数（没开版本隔离时存档在公共目录，不会被删，这里是 0）
+    pub worlds: usize,
+    pub backups: usize,
+    pub bytes: u64,
+    pub dependents: Vec<String>,
+}
+
+/// 版本文件夹；名字不合格或者不存在都报找不到
+fn version_dir(game: &GameDir, id: &str) -> Result<PathBuf> {
+    let dir = game.versions().join(id);
+    if !crate::engine::safepath::name_ok(id) || !dir.is_dir() {
+        return Err(Error::VersionNotFound(id.into()));
+    }
+    Ok(dir)
+}
+
+pub fn delete_info(game: &GameDir, id: &str) -> Result<DeleteInfo> {
+    let dir = version_dir(game, id)?;
+    Ok(DeleteInfo {
+        worlds: crate::engine::saves::list(&dir).len(),
+        backups: crate::engine::saves::backups(&dir).len(),
+        bytes: crate::engine::migrate::stats(&dir).1,
+        dependents: dependents(game, id),
+    })
+}
+
+/// 删除整个版本文件夹。默认移到系统回收站；`permanent` 是回收站用不了、用户又确认过之后才用的彻底删除。
+/// 公共的 libraries / assets 不动，别的版本还要用
+pub fn delete_version(game: &GameDir, id: &str, permanent: bool) -> Result<()> {
+    let dir = version_dir(game, id)?;
+    let deps = dependents(game, id);
+    if !deps.is_empty() {
+        let list = deps.join("、");
+        return Err(Error::coded("install.hasDependents", &[("id", &id), ("list", &list)], format!("还有版本要用到「{id}」：{list}。先删掉它们再删这个")));
+    }
+    if permanent {
+        // 文件夹本身是链接 / junction 时只去掉链接，不进去删别处的文件
+        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_file(&dir)).map_err(Into::into);
+        }
+        return std::fs::remove_dir_all(&dir).map_err(Into::into);
+    }
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        // 默认方式要控制「访达」，会弹系统授权；这个不用
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete(&dir).map_err(|e| Error::coded("install.trash", &[("detail", &e)], format!("没法移到回收站：{e}")))
+}
+
 /// 复制版本：整个版本文件夹（版本隔离时包括模组、配置、存档）复制一份，再改 json 里的 id 和 jar 文件名。
-/// 复制品的游玩时长从零算。符号链接不跟进去，直接跳过
+/// 复制品的游玩时长从零算；存档备份、旧日志不复制。符号链接不跟进去，直接跳过
 pub fn copy_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
     validate_version_name(new)?;
     if !crate::engine::safepath::name_ok(old) || !game.version_json(old).is_file() {
@@ -271,8 +409,9 @@ pub fn copy_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
         return Err(Error::Other(format!("已经有名为「{new}」的版本了")));
     }
     let result = (|| {
-        copy_dir(&game.versions().join(old), &dest)?;
+        copy_dir(&game.versions().join(old), &dest, &[crate::engine::saves::BACKUP_DIR, "logs", "crash-reports"])?;
         let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dest.join(format!("{old}.json")))?)?;
+        remember_mc_version(game, old, &mut v);
         v["id"] = serde_json::Value::String(new.to_string());
         std::fs::write(game.version_json(new), serde_json::to_string_pretty(&v)?)?;
         let _ = std::fs::remove_file(dest.join(format!("{old}.json")));
@@ -291,17 +430,18 @@ pub fn copy_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
     result
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+/// `skip`：最外层不复制的文件夹
+fn copy_dir(from: &Path, to: &Path, skip: &[&str]) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         crate::engine::cancel::check()?;
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
-        if kind.is_symlink() {
+        if kind.is_symlink() || skip.iter().any(|s| entry.file_name() == *s) {
             continue;
         } else if kind.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+            copy_dir(&entry.path(), &target, &[])?;
         } else {
             std::fs::copy(entry.path(), &target)?;
         }
@@ -373,7 +513,7 @@ pub async fn list_installed(game: &GameDir) -> Result<Vec<InstalledVersion>> {
             play_time_secs: inst.play_time_secs,
             last_played: inst.last_played,
             modpack: inst.modpack.map(|m| m.name),
-            incomplete: game.versions().join(&id).join(INCOMPLETE_MARK).exists(),
+            incomplete: is_marked_incomplete(game, &id) || crate::engine::modpack::pending::exists(&game.versions().join(&id)),
             id,
             loader: crate::engine::loader::detect(&v),
             optifine: crate::engine::loader::optifine::detect(&v),
@@ -451,6 +591,45 @@ mod tests {
         assert!(rename_version(&game, "other", "a/b").is_err());
         assert!(rename_version(&game, "other", "con?").is_err());
         assert!(rename_version(&game, "other", " other2").is_err());
+    }
+
+    #[test]
+    fn delete_refuses_dependents_and_only_removes_that_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = GameDir::new(dir.path());
+        for (id, json) in [("1.21.1", r#"{"id":"1.21.1"}"#), ("Pack", r#"{"id":"Pack","inheritsFrom":"1.21.1"}"#)] {
+            std::fs::create_dir_all(game.versions().join(id)).unwrap();
+            std::fs::write(game.version_json(id), json).unwrap();
+        }
+        let world = game.versions().join("Pack/saves/World");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), "x").unwrap();
+        let info = delete_info(&game, "Pack").unwrap();
+        assert_eq!((info.worlds, info.dependents.len()), (1, 0));
+        assert_eq!(delete_info(&game, "1.21.1").unwrap().dependents, ["Pack"]);
+        assert!(delete_version(&game, "1.21.1", true).is_err(), "Pack 还要用它");
+        assert!(game.version_json("1.21.1").is_file());
+        for bad in ["", "..", "../versions", "没有这个"] {
+            assert!(delete_version(&game, bad, true).is_err(), "{bad:?}");
+        }
+        delete_version(&game, "Pack", true).unwrap();
+        assert!(!game.versions().join("Pack").exists());
+        delete_version(&game, "1.21.1", true).unwrap();
+        assert!(game.versions().is_dir());
+    }
+
+    #[tokio::test]
+    async fn renamed_and_copied_vanilla_keep_the_real_mc_version() {
+        use crate::engine::meta::version::base_minecraft_version;
+        let dir = tempfile::tempdir().unwrap();
+        let game = GameDir::new(dir.path());
+        std::fs::create_dir_all(game.versions().join("1.21.1/logs")).unwrap();
+        std::fs::write(game.version_json("1.21.1"), r#"{"id":"1.21.1"}"#).unwrap();
+        copy_version(&game, "1.21.1", "1.21.1 (2)").unwrap();
+        assert!(!game.versions().join("1.21.1 (2)/logs").exists(), "旧日志不复制");
+        rename_version(&game, "1.21.1 (2)", "我的生存").unwrap();
+        assert_eq!(base_minecraft_version(&game.versions(), "我的生存").await.unwrap(), "1.21.1");
+        assert_eq!(base_minecraft_version(&game.versions(), "1.21.1").await.unwrap(), "1.21.1");
     }
 
     #[test]
