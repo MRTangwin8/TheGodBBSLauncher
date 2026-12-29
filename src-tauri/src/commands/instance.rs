@@ -84,34 +84,36 @@ pub async fn world_backups(state: State<'_, AppState>, version_id: String) -> Re
 #[tauri::command]
 pub async fn world_backup(state: State<'_, AppState>, version_id: String, world: String) -> Result<Backup> {
     let _task = state.begin_task()?;
-    let (game, dir, global) = locate(&state, &version_id).await?;
+    let (_, dir, _) = locate(&state, &version_id).await?;
     // 游戏开着时区块写了一半，备份出来可能是坏档
-    ensure_idle(&state, &game, &dir, global, "游戏还开着，先退出游戏再备份存档").await?;
-    blocking(move || saves::backup(&dir, &world)).await
+    let guard = state.maintain(&dir, world_busy()).await?;
+    blocking(move || {
+        let _guard = guard;
+        saves::backup(&dir, &world)
+    }).await
 }
 
-/// 有没有正在运行的游戏用着这个游戏目录
-async fn ensure_idle(state: &AppState, game: &GameDir, dir: &std::path::Path, global: bool, msg: &str) -> Result<()> {
-    let running: Vec<String> = state.games.lock().await.values().map(|g| g.version_id.clone()).collect();
-    if running.iter().any(|v| instance::game_dir(game, v, global) == dir) {
-        return Err(Error::Other(msg.into()));
-    }
-    Ok(())
+fn world_busy() -> Error {
+    Error::coded("worldBusy", &[], "游戏正在启动或运行，请先退出游戏再处理存档备份")
 }
 
 /// 恢复会替换存档文件夹，用到同一个游戏目录的游戏都得先关掉
 #[tauri::command]
 pub async fn world_restore(state: State<'_, AppState>, version_id: String, file: String) -> Result<Option<Backup>> {
     let _task = state.begin_task()?;
-    let (game, dir, global) = locate(&state, &version_id).await?;
-    ensure_idle(&state, &game, &dir, global, "游戏还开着，先退出游戏再恢复存档").await?;
-    blocking(move || saves::restore(&dir, &file)).await
+    let (_, dir, _) = locate(&state, &version_id).await?;
+    let guard = state.maintain(&dir, world_busy()).await?;
+    blocking(move || {
+        let _guard = guard;
+        saves::restore(&dir, &file)
+    }).await
 }
 
 #[tauri::command]
 pub async fn world_backup_delete(state: State<'_, AppState>, version_id: String, file: String) -> Result<()> {
     state.ensure_not_migrating()?;
     let (_, dir, _) = locate(&state, &version_id).await?;
+    let _guard = state.maintain(&dir, world_busy()).await?;
     saves::delete_backup(&dir, &file)
 }
 
@@ -133,18 +135,19 @@ pub async fn server_list(state: State<'_, AppState>, version_id: String) -> Resu
 }
 
 /// 改列表前先确认游戏没开：游戏退出时会把它内存里的列表写回 servers.dat，改了也会被盖掉
-async fn editable(state: &AppState, version_id: &str) -> Result<PathBuf> {
+async fn editable(state: &AppState, version_id: &str) -> Result<(PathBuf, super::DirectoryGuard)> {
     state.ensure_not_migrating()?;
-    let (game, dir, global) = locate(state, version_id).await?;
-    ensure_idle(state, &game, &dir, global, "游戏还开着，退出游戏后再改服务器列表（不然游戏退出时会把改动盖掉）").await?;
-    Ok(servers_file(&dir))
+    let (_, dir, _) = locate(state, version_id).await?;
+    let guard = state.maintain(&dir, Error::coded("serversBusy", &[], "游戏正在启动或运行，请先退出游戏再改服务器列表，以免改动被覆盖")).await?;
+    Ok((servers_file(&dir), guard))
 }
 
 #[tauri::command]
 pub async fn server_add(state: State<'_, AppState>, version_id: String, name: String, address: String) -> Result<Vec<SavedServer>> {
     let ip = checked_address(&address)?;
-    let file = editable(&state, &version_id).await?;
+    let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
+        let _guard = guard;
         servers::add(&file, &name, &ip)?;
         servers::list(&file)
     })
@@ -154,8 +157,9 @@ pub async fn server_add(state: State<'_, AppState>, version_id: String, name: St
 #[tauri::command]
 pub async fn server_update(state: State<'_, AppState>, version_id: String, index: usize, name: String, address: String) -> Result<Vec<SavedServer>> {
     let ip = checked_address(&address)?;
-    let file = editable(&state, &version_id).await?;
+    let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
+        let _guard = guard;
         servers::update(&file, index, &name, &ip)?;
         servers::list(&file)
     })
@@ -164,8 +168,9 @@ pub async fn server_update(state: State<'_, AppState>, version_id: String, index
 
 #[tauri::command]
 pub async fn server_remove(state: State<'_, AppState>, version_id: String, index: usize) -> Result<Vec<SavedServer>> {
-    let file = editable(&state, &version_id).await?;
+    let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
+        let _guard = guard;
         servers::remove(&file, index)?;
         servers::list(&file)
     })
@@ -174,8 +179,9 @@ pub async fn server_remove(state: State<'_, AppState>, version_id: String, index
 
 #[tauri::command]
 pub async fn server_move(state: State<'_, AppState>, version_id: String, from: usize, to: usize) -> Result<Vec<SavedServer>> {
-    let file = editable(&state, &version_id).await?;
+    let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
+        let _guard = guard;
         servers::reorder(&file, from, to)?;
         servers::list(&file)
     })

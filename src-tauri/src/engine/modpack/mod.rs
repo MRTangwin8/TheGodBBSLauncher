@@ -222,9 +222,13 @@ fn loader_from_id(id: &str) -> Option<LoaderKind> {
 }
 
 fn read_text(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<String> {
-    let mut e = zip.by_name(name).map_err(|_| Error::Other(format!("整合包里没有 {name}")))?;
+    let e = zip.by_name(name).map_err(|_| Error::Other(format!("整合包里没有 {name}")))?;
     let mut s = String::new();
-    e.read_to_string(&mut s)?;
+    const MAX_MANIFEST: u64 = 16 << 20;
+    e.take(MAX_MANIFEST + 1).read_to_string(&mut s)?;
+    if s.len() as u64 > MAX_MANIFEST {
+        return Err(Error::Other(format!("整合包清单 {name} 太大，请检查文件")));
+    }
     // 有的工具会写 UTF-8 BOM
     Ok(s.trim_start_matches('\u{feff}').to_string())
 }

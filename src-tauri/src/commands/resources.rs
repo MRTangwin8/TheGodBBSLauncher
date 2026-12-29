@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::versions::INSTALL_PROGRESS_EVENT;
 use super::AppState;
-use crate::engine::download::{DownloadReport, Downloader, Progress};
+use crate::engine::download::{DownloadReport, Downloader, Progress, ProgressFn};
 use crate::engine::install::{GameDir, Stage};
 use crate::engine::loader::{self, LoaderKind};
 use crate::engine::meta::version::base_minecraft_version;
@@ -13,9 +13,10 @@ use crate::engine::meta::VersionJson;
 use crate::engine::resources::local::{self, LocalResource, UpdateCheck};
 use crate::engine::resources::compat::{check_jar, CompatReport, GameEnv, RuntimeJar};
 use crate::engine::resources::resolve::{self, Checker, InstallPlan, Target};
+use crate::engine::resources::dropin::{self, Dropped, Selection};
 use crate::engine::resources::{ResourceApi, ResourceKind, ResourceSource, ResourceVersion, SearchPage, SearchQuery};
 use crate::engine::http::{within, SEARCH_TIMEOUT};
-use crate::engine::Result;
+use crate::engine::{Error, Result};
 
 async fn api(state: &AppState) -> ResourceApi {
     let key = state.settings.read().await.curseforge_api_key.trim().to_string();
@@ -137,6 +138,12 @@ struct JobProgress {
     progress: Progress,
 }
 
+fn progress_reporter(app: AppHandle, job_id: String) -> ProgressFn {
+    Arc::new(move |progress| {
+        let _ = app.emit(INSTALL_PROGRESS_EVENT, JobProgress { version_id: job_id.clone(), stage: Stage::Files, progress });
+    })
+}
+
 #[tauri::command]
 pub async fn resource_install(
     app: AppHandle,
@@ -147,22 +154,23 @@ pub async fn resource_install(
     plan: InstallPlan,
 ) -> Result<DownloadReport> {
     let _task = state.begin_task()?;
+    let job = state.cancellable(&job_id);
     let t = target(&state, &version_id, kind).await?;
-    std::fs::create_dir_all(&t.dir)?;
+    let root = t.dir.parent().ok_or_else(|| Error::Other("找不到资源所在的游戏目录".into()))?;
     let settings = state.settings.read().await.clone();
     let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
         .with_curseforge_key(Some(&settings.curseforge_api_key));
-    let job_id2 = job_id.clone();
-    let report = Arc::new(move |progress| {
-        let _ = app.emit(INSTALL_PROGRESS_EVENT, JobProgress { version_id: job_id.clone(), stage: Stage::Files, progress });
-    });
-    let job = state.cancellable(&job_id2);
-    let r = job.run(resolve::execute(&downloader, &t.dir, &plan, Some(&cache_dir(&state)), report)).await?;
-    // 下载失败记在报告里而不是报错；被取消时统一报「已取消」
-    if job.is_cancelled() {
-        return Err(crate::engine::cancel::error());
-    }
-    Ok(r)
+    let report = progress_reporter(app, job_id);
+    let state = state.inner();
+    let maintain = |ready| async move {
+        let busy = if ready {
+            Error::coded("resource.running", &[], "游戏正在启动或运行，资源没有改动。退出游戏后再试，已缓存的文件不用重下")
+        } else {
+            Error::coded("resource.busy", &[], "游戏正在启动或运行，请先退出游戏再替换资源文件")
+        };
+        state.maintain(root, busy).await
+    };
+    job.run(resolve::execute_guarded(&downloader, &t.dir, &plan, Some(&cache_dir(state)), report, maintain)).await
 }
 
 #[tauri::command]
@@ -177,6 +185,16 @@ pub async fn local_resources(state: State<'_, AppState>, version_id: String, kin
 pub async fn mod_updates(state: State<'_, AppState>, version_id: String) -> Result<UpdateCheck> {
     let t = target(&state, &version_id, ResourceKind::Mod).await?;
     within(SEARCH_TIMEOUT * 2, local::check_updates(&api(&state).await, &t.dir, t.game_version.as_deref(), t.loader)).await
+}
+
+#[tauri::command]
+pub async fn mod_update_plan(app: AppHandle, state: State<'_, AppState>, job_id: String, version_id: String, updates: Vec<resolve::UpdateRoot>) -> Result<InstallPlan> {
+    let job = state.cancellable(&job_id);
+    job.run(async {
+        let t = target(&state, &version_id, ResourceKind::Mod).await?;
+        let checker = checker(&state, &version_id).await?;
+        resolve::update_plan(&api(&state).await, &t, updates, &checker, progress_reporter(app, job_id)).await
+    }).await
 }
 
 #[tauri::command]
@@ -197,4 +215,30 @@ pub async fn local_resource_delete(state: State<'_, AppState>, version_id: Strin
     state.ensure_not_migrating()?;
     let t = target(&state, &version_id, kind).await?;
     local::delete(&t.dir, &filename)
+}
+
+#[tauri::command]
+pub async fn inspect_dropped(state: State<'_, AppState>, paths: Vec<std::path::PathBuf>, version_id: Option<String>) -> Result<Vec<Dropped>> {
+    let target = if let Some(id) = version_id {
+        let settings = state.settings.read().await.clone();
+        let game = GameDir::new(settings.game_dir);
+        let env = GameEnv::detect(&game, &id).await?;
+        Some((crate::engine::instance::game_dir(&game, &id, settings.isolate_versions), env))
+    } else { None };
+    tokio::task::spawn_blocking(move || {
+        let runtime = target.as_ref().and_then(|(_, env)| env.runtime_jar.as_deref()).and_then(RuntimeJar::open);
+        dropin::inspect(paths, target.as_ref().map(|(dir, env)| (dir.as_path(), env, runtime.as_ref())))
+    }).await.map_err(|e| Error::Other(format!("读取拖入文件失败：{e}")))
+}
+
+#[tauri::command]
+pub async fn install_dropped(app: AppHandle, state: State<'_, AppState>, job_id: String, version_id: String, items: Vec<Selection>) -> Result<DownloadReport> {
+    let _task = state.begin_task()?;
+    let job = state.cancellable(&job_id);
+    job.run(async {
+        let t = target(&state, &version_id, ResourceKind::Mod).await?;
+        let root = t.dir.parent().ok_or_else(|| Error::Other("找不到资源所在的游戏目录".into()))?;
+        let maintain = || state.maintain(root, Error::coded("resource.busy", &[], "游戏正在启动或运行，请先退出游戏再替换资源文件"));
+        dropin::install(root.to_owned(), t.loader, items, progress_reporter(app, job_id), maintain).await
+    }).await
 }

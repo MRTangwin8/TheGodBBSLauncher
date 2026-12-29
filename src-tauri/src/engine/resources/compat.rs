@@ -179,7 +179,7 @@ fn bump(v: &str, idx: usize) -> String {
     while nums.len() <= idx {
         nums.push(0);
     }
-    nums[idx] += 1;
+    nums[idx] = nums[idx].saturating_add(1);
     nums.truncate(idx + 1);
     nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")
 }
@@ -228,16 +228,55 @@ fn plain_version(v: &str) -> bool {
 
 type Unit = zip::ZipArchive<Cursor<Vec<u8>>>;
 
-fn read(unit: &mut Unit, name: &str) -> Option<Vec<u8>> {
-    let mut e = unit.by_name(name).ok()?;
+fn read<R: Read + std::io::Seek>(unit: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+    let e = unit.by_name(name).ok()?;
+    let limit = if name.ends_with(".jar") { 64 << 20 } else { 4 << 20 };
+    if e.size() > limit { return None; }
     let mut buf = Vec::new();
-    e.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    e.take(limit + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= limit).then_some(buf)
+}
+
+/// 只读 jar 自己声明的模组，不把依赖声明里的 id 算成它提供的模组。
+pub(super) fn mod_ids(path: &Path) -> Vec<String> {
+    let Some(mut jar) = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) else { return vec![] };
+    let mut ids = Vec::new();
+    let mut add = |id: Option<&str>| {
+        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            ids.push(id.to_ascii_lowercase());
+        }
+    };
+    for name in ["fabric.mod.json", "quilt.mod.json", "mcmod.info"] {
+        let Some(v) = read(&mut jar, name).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        match name {
+            "fabric.mod.json" => {
+                add(v["id"].as_str());
+                for alias in v["provides"].as_array().into_iter().flatten() {
+                    add(alias.as_str());
+                }
+            }
+            "quilt.mod.json" => add(v["quilt_loader"]["id"].as_str()),
+            _ => {
+                add(v["modid"].as_str());
+                for m in v.as_array().or_else(|| v["modList"].as_array()).into_iter().flatten() {
+                    add(m["modid"].as_str());
+                }
+            }
+        }
+    }
+    for name in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        let Some(t) = read(&mut jar, name).and_then(|b| String::from_utf8(b).ok()).and_then(|s| s.parse::<toml::Table>().ok()) else { continue };
+        for m in t.get("mods").and_then(|v| v.as_array()).into_iter().flatten() {
+            add(m.get("modId").and_then(|v| v.as_str()));
+        }
+    }
+    ids
 }
 
 /// 外层 jar + Jar-in-Jar 里嵌套的 jar（NeoForge: META-INF/jarjar，Fabric: META-INF/jars）
-fn units(bytes: Vec<u8>, depth: usize, out: &mut Vec<Unit>) {
+fn units(bytes: Vec<u8>, depth: usize, out: &mut Vec<Unit>, remaining: &mut usize) {
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return };
+    if zip.len() > 65536 { return; }
     if depth < 2 {
         let nested: Vec<String> = zip
             .file_names()
@@ -245,8 +284,11 @@ fn units(bytes: Vec<u8>, depth: usize, out: &mut Vec<Unit>) {
             .map(str::to_string)
             .collect();
         for n in nested {
+            if out.len() >= 128 || *remaining == 0 { break; }
             if let Some(b) = read(&mut zip, &n) {
-                units(b, depth + 1, out);
+                if b.len() > *remaining { break; }
+                *remaining -= b.len();
+                units(b, depth + 1, out, remaining);
             }
         }
     }
@@ -412,7 +454,8 @@ pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> Co
         return CompatReport { status: CompatStatus::Unknown, problems: vec![], notes: vec!["无法读取文件".into()] };
     };
     let mut list = Vec::new();
-    units(bytes, 0, &mut list);
+    let mut nested_budget = 128 << 20;
+    units(bytes, 0, &mut list, &mut nested_budget);
 
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -422,7 +465,7 @@ pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> Co
     for unit in &mut list {
         let has = |u: &mut Unit, n: &str| u.by_name(n).is_ok();
         plat.neoforge |= has(unit, "META-INF/neoforge.mods.toml");
-        plat.forge |= has(unit, "META-INF/mods.toml");
+        plat.forge |= has(unit, "META-INF/mods.toml") || has(unit, "mcmod.info");
         plat.fabric |= has(unit, "fabric.mod.json");
         plat.quilt |= has(unit, "quilt.mod.json");
 

@@ -1,5 +1,6 @@
 // 浏览器预览用的假数据，只为看界面，不做任何真实下载或登录
 import type { AccountList, InstalledVersion, MpState, Settings, VersionManifest } from "./types";
+import type { Dropped, DropSelection, LocalResource, SearchQuery } from "./types";
 
 const ids: [string, VersionManifest["versions"][number]["type"], string][] = [
   ["24w44a", "snapshot", "2024-10-30"],
@@ -115,6 +116,40 @@ function mpState(): MpState {
   return base;
 }
 
+const mockLocal = new Map<string, LocalResource[]>();
+function mockModSearch(q: SearchQuery, source: unknown) {
+  if (q.kind !== "mod") return;
+  if (source !== "klpbbs" && /\p{Script=Han}/u.test(q.query)) return { total: 0, hits: [] };
+  if (q.query.toLowerCase() !== "create") return;
+  const cf = source === "curseforge";
+  return { total: 1, hits: [{
+    source: cf ? "curseforge" : "modrinth", id: cf ? "328085" : "LNytGWDc", slug: "create", title: "Create", author: "simibubi",
+    description: "A mod for building, decoration and aesthetic automation.", iconUrl: null, downloads: 100000000, categories: ["Technology"],
+    updated: "2026-10-01T00:00:00Z", pageUrl: cf ? "https://www.curseforge.com/minecraft/mc-mods/create" : "https://modrinth.com/mod/create",
+  }] };
+}
+
+function mockDrop(path: string, versionId: string | null): Dropped {
+  const filename = path.split(/[\\/]/).pop()!;
+  const jar = /\.jar$/i.test(filename);
+  const kind = /\.mrpack$/i.test(filename) ? "modpack" : jar ? /optifine/i.test(filename) ? "optifine" : /installer/i.test(filename) ? "installer"
+    : /core|unknown/i.test(filename) ? "unknownJar" : "mod" : !/\.zip$/i.test(filename) ? "unsupported"
+    : /shader/i.test(filename) ? "shader" : /data/i.test(filename) ? "datapack" : /world/i.test(filename) ? "world" : "resourcepack";
+  const loader = installed.find((v) => v.id === versionId)?.loader;
+  const sodium = jar && /sodium/i.test(filename);
+  const forge = /forge/i.test(filename);
+  const issue = jar && !loader && versionId && kind !== "installer" ? "vanilla" : kind === "optifine" && loader !== "forge" ? "forge"
+    : ["mod", "resourcepack", "modpack", "optifine"].includes(kind) ? null : kind;
+  const local = mockLocal.get(`${versionId}:${jar ? 'mod' : kind}`);
+  return {
+    path, filename, kind, issue, name: sodium ? "Sodium" : filename, modId: sodium ? "sodium" : null, size: 2100000,
+    hash: versionId && (!issue || issue === "shader" || issue === "unknownJar") && kind !== "modpack" ? "mock" : "",
+    loaders: kind === "mod" ? [forge ? "forge" : "fabric"] : kind === "optifine" ? ["forge"] : [],
+    compat: kind === "mod" && loader ? { status: forge ? "problem" : "ok", problems: forge ? ["Forge → Fabric"] : [], notes: [] } : null,
+    installed: !!local?.some((r) => r.filename === filename), replaces: sodium ? ["sodium-fabric-0.8.13.jar"] : [],
+  };
+}
+
 export async function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   await new Promise((r) => setTimeout(r, 200));
   const unsupported = () => {
@@ -207,7 +242,28 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
         },
       }],
     }),
+    mod_update_plan: () => ({
+      items: (args!.updates as import("./types").UpdateRoot[]).map(({ resource, filename, enabled }) => ({
+        source: resource.source, projectId: resource.projectId, title: resource.name, versionId: resource.id, versionNumber: resource.versionNumber,
+        file: { ...resource.file, filename: resource.file!.filename + (enabled ? "" : ".disabled") }, requiredBy: null, replaces: [filename],
+        compat: { status: "ok", problems: [], notes: [] }, note: null, alternative: null, roots: [filename], incompatible: [], unresolved: [],
+      })),
+      alreadyInstalled: [], unresolved: [], optional: [], incompatible: [],
+    }),
     resource_install: () => ({ total: 1, downloaded: 1, skipped: 0, failed: [] }),
+    inspect_dropped: () => (args!.paths as string[]).map((p) => mockDrop(p, args!.versionId as string | null)),
+    install_dropped: async () => {
+      const items = args!.items as DropSelection[];
+      for (const item of items) {
+        const r = mockDrop(item.path, args!.versionId as string);
+        const kind = r.filename.toLowerCase().endsWith(".jar") ? "mod" : r.kind;
+        const list = await mock<LocalResource[]>("local_resources", { versionId: args!.versionId, kind });
+        const kept = list.filter((x) => !r.replaces.includes(x.filename) && x.filename !== r.filename);
+        kept.push({ filename: r.filename, enabled: true, size: r.size, projectId: null, slug: r.modId, title: r.name, version: null });
+        mockLocal.set(`${args!.versionId}:${kind}`, kept);
+      }
+      return { total: items.length, downloaded: items.length, skipped: 0, failed: [] };
+    },
     // 预览默认"已是最新"，免得弹窗盖住截图；地址加 ?mockUpdate 可以看到有更新时的样子
     check_update: () => {
       const has = location.search.includes("mockUpdate");
@@ -250,14 +306,14 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
             { id: "0.17.0-beta.1", version: "0.17.0-beta.1", stable: false },
           ],
     resource_target: () => ({ mcVersion: "1.21.1", loader: "fabric", dir: "C:/mc/versions/fabric-loader-0.16.9-1.21.1/mods", curseforgeViaMirror: true }),
-    klpbbs_search: () => ({
+    klpbbs_search: () => mockModSearch(args!.query as SearchQuery, "klpbbs") ?? ({
       total: 2,
       hits: [
         { source: "curseforge", id: "238222", slug: "jei", title: "JEI 物品管理器", description: "查询物品、配方与用途。", author: "mezz", iconUrl: null, downloads: 460000000, categories: ["物品管理"], updated: "2026-10-01T00:00:00Z", pageUrl: "https://www.curseforge.com/minecraft/mc-mods/jei" },
         { source: "modrinth", id: "AANobbMI", slug: "sodium", title: "钠 Sodium", description: "Minecraft 客户端渲染优化模组。", author: "jellysquid3", iconUrl: null, downloads: 80000000, categories: ["优化"], updated: "2026-10-01T00:00:00Z", pageUrl: "https://modrinth.com/mod/sodium" },
       ],
     }),
-    resource_search: () => ((args?.query as { kind?: string } | undefined)?.kind === "modpack" ? modpackPage : {
+    resource_search: () => mockModSearch(args!.query as SearchQuery, args!.source) ?? ((args?.query as SearchQuery)?.kind === "modpack" ? modpackPage : {
       total: 2,
       hits: [
         { source: "modrinth", id: "PtjYWJkn", slug: "sodium-extra", title: "Sodium Extra", description: "A Sodium addon that adds features that shouldn't be in Sodium.", author: "FlashyReese", iconUrl: null, downloads: 29000000, categories: ["optimization", "utility"], updated: "2026-09-01T00:00:00Z", pageUrl: "https://modrinth.com/mod/sodium-extra" },
@@ -270,26 +326,26 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     ],
     resource_plan: () => ({
       items: [
-        { source: "modrinth", projectId: "PtjYWJkn", title: "Sodium Extra", versionId: "v1", versionNumber: "mc1.21.1-0.9.4+fabric", file: { url: "", filename: "sodium-extra-0.9.4.jar", sha1: null, size: 1024000 }, requiredBy: null, replaces: [], compat: { status: "ok", problems: [], notes: ["已核对 76 个必需的 Mixin 注入点"] }, note: null, alternative: null },
-        { source: "modrinth", projectId: "AANobbMI", title: "Sodium", versionId: "s1", versionNumber: "mc1.21.1-0.8.13-fabric", file: { url: "", filename: "sodium-fabric-0.8.13.jar", sha1: null, size: 2048000 }, requiredBy: "Sodium Extra", replaces: [], compat: { status: "ok", problems: [], notes: ["已核对 75 个必需的 Mixin 注入点"] }, note: "原定的 mc1.21.1-0.8.12 不兼容（CameraMixin 要修改的 Camera.setup 在当前游戏里不存在），已自动换成 mc1.21.1-0.8.13", alternative: null },
+        { source: "modrinth", projectId: "PtjYWJkn", title: "Sodium Extra", versionId: "v1", versionNumber: "mc1.21.1-0.9.4+fabric", file: { url: "", filename: "sodium-extra-0.9.4.jar", sha1: null, size: 1024000 }, requiredBy: null, replaces: [], compat: { status: "ok", problems: [], notes: ["已核对 76 个必需的 Mixin 注入点"] }, note: null, alternative: null, roots: [], incompatible: [], unresolved: [] },
+        { source: "modrinth", projectId: "AANobbMI", title: "Sodium", versionId: "s1", versionNumber: "mc1.21.1-0.8.13-fabric", file: { url: "", filename: "sodium-fabric-0.8.13.jar", sha1: null, size: 2048000 }, requiredBy: "Sodium Extra", replaces: [], compat: { status: "ok", problems: [], notes: ["已核对 75 个必需的 Mixin 注入点"] }, note: "原定的 mc1.21.1-0.8.12 不兼容（CameraMixin 要修改的 Camera.setup 在当前游戏里不存在），已自动换成 mc1.21.1-0.8.13", alternative: null, roots: [], incompatible: [], unresolved: [] },
       ],
       alreadyInstalled: [],
       unresolved: [],
       optional: ["Iris Shaders", "Reese's Sodium Options"],
       incompatible: [],
     }),
-    local_resources: () =>
+    local_resources: () => mockLocal.get(`${args?.versionId}:${args?.kind}`) ?? (
       args?.kind === "resourcepack"
         ? [
-            { filename: "Faithful 32x.zip", enabled: true, size: 15728640, projectId: null, title: null, version: null },
-            { filename: "my-pack", enabled: true, size: 0, projectId: null, title: null, version: null },
+            { filename: "Faithful 32x.zip", enabled: true, size: 15728640, projectId: null, slug: null, title: null, version: null },
+            { filename: "my-pack", enabled: true, size: 0, projectId: null, slug: null, title: null, version: null },
           ]
         : args?.kind === "shader"
-          ? [{ filename: "ComplementaryReimagined_r5.5.zip.disabled", enabled: false, size: 1048576, projectId: null, title: null, version: null }]
+          ? [{ filename: "ComplementaryReimagined_r5.5.zip.disabled", enabled: false, size: 1048576, projectId: null, slug: null, title: null, version: null }]
           : [
-              { filename: "sodium-fabric-0.8.13.jar", enabled: true, size: 2048000, projectId: "AANobbMI", title: "Sodium", version: "0.8.13" },
-              { filename: "old-mod.jar.disabled", enabled: false, size: 51200, projectId: null, title: null, version: null },
-            ],
+              { filename: "sodium-fabric-0.8.13.jar", enabled: true, size: 2048000, projectId: "AANobbMI", slug: "sodium", title: "Sodium", version: "0.8.13" },
+              { filename: "old-mod.jar.disabled", enabled: false, size: 51200, projectId: null, slug: null, title: null, version: null },
+            ]),
     local_compat: () => [
       { filename: "sodium-fabric-0.8.13.jar", report: { status: "ok", problems: [], notes: ["已核对 75 个必需的 Mixin 注入点"] } },
       { filename: "old-mod.jar.disabled", report: { status: "problem", problems: ["需要 Minecraft [1.20,1.21)，当前是 1.21.1"], notes: [] } },

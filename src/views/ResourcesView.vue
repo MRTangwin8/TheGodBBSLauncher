@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ask } from "../utils";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import type { ModName } from "../mod-search";
 import { useRoute } from "vue-router";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, inTauri } from "../api";
@@ -21,6 +22,29 @@ const kind = ref<ResourceKind>("mod");
 const source = ref<ResourceSource | "klpbbs">("modrinth");
 const tab = ref<"browse" | "installed" | "community">("browse");
 const query = ref("");
+const names = shallowRef<typeof import("../mod-search")>();
+const candidates = ref<ModName[]>([]);
+const translated = ref("");
+const searched = ref("");
+const suggestEnglish = ref(false);
+// undefined 自动选择，空串明确按原文搜。翻页和切来源时保留用户的选择。
+const choice = ref<string>();
+watch(query, () => { choice.value = undefined; }, { flush: "sync" });
+watch([kind, locale], async () => {
+  if (kind.value === "mod" && locale.value === "zh-CN") names.value = await import("../mod-search");
+}, { immediate: true });
+
+function title(text: string, slug: string | null) {
+  const zh = kind.value === "mod" && locale.value === "zh-CN" && slug && names.value?.displayName(slug);
+  return zh && !text.includes(zh) ? `${zh} ${text}` : text;
+}
+
+function choose(en: string) {
+  query.value = searched.value;
+  choice.value = en;
+  offset.value = 0;
+  search();
+}
 const sort = ref<SortBy>("relevance");
 const PAGE = 20;
 const offset = ref(0);
@@ -80,7 +104,10 @@ onMounted(async () => {
 
 const isVanillaMod = computed(() => kind.value === "mod" && target.value && !target.value.loader);
 
-watch([versionId, kind], async () => {
+watch([versionId, kind], async (_, __, invalidate) => {
+  ++searchSeq;
+  let stale = false;
+  invalidate(() => { stale = true; });
   if (isModpack.value) {
     if (tab.value === "installed") tab.value = "browse";
     target.value = null;
@@ -96,10 +123,14 @@ watch([versionId, kind], async () => {
   }
   error.value = null;
   try {
-    target.value = await api.resourceTarget(versionId.value, kind.value);
+    const next = await api.resourceTarget(versionId.value, kind.value);
+    if (stale) return;
+    target.value = next;
     cfMirror.value = target.value.curseforgeViaMirror;
   } catch (e) {
+    if (stale) return;
     error.value = errText(e);
+    searching.value = false;
     return;
   }
   offset.value = 0;
@@ -112,6 +143,7 @@ watch([source, sort], () => {
 });
 
 watch(tab, refresh);
+watch(() => versions.resourcesRevision, () => { if (tab.value === "installed") loadLocal(); });
 
 async function refresh() {
   if (tab.value === "browse") await search();
@@ -125,9 +157,17 @@ async function search() {
   const seq = ++searchSeq;
   searching.value = true;
   error.value = null;
+  const original = query.value;
+  const chosen = choice.value;
+  const chinese = kind.value === "mod" && /\p{Script=Han}/u.test(original);
+  suggestEnglish.value = false;
+  translated.value = "";
   try {
+    const matches = chinese ? (await import("../mod-search")).matchModName(original) : [];
+    if (seq !== searchSeq) return;
+    const en = matches.length ? chosen ?? matches[0].en : "";
     const searchQuery = {
-      query: query.value,
+      query: en || original,
       kind: kind.value,
       gameVersion: isModpack.value ? null : target.value?.mcVersion ?? null,
       loader: kind.value === "mod" ? target.value?.loader ?? null : null,
@@ -138,7 +178,12 @@ async function search() {
     const got = source.value === "klpbbs"
       ? await api.klpbbsSearch(searchQuery)
       : await api.resourceSearch(source.value, searchQuery);
-    if (seq === searchSeq) page.value = got;
+    if (seq !== searchSeq) return;
+    page.value = got;
+    searched.value = original;
+    translated.value = en;
+    candidates.value = matches.filter((m) => m.en !== en);
+    suggestEnglish.value = chinese && !matches.length && source.value !== "klpbbs" && !got.hits.length;
   } catch (e) {
     if (seq !== searchSeq) return;
     error.value = errText(e);
@@ -153,16 +198,19 @@ function go(delta: number) {
   search();
 }
 
+let localSeq = 0;
 async function loadLocal() {
   if (!versionId.value) return;
+  const seq = ++localSeq;
   compat.value = {};
   localLoading.value = true;
   try {
-    local.value = await api.localResources(versionId.value, kind.value);
+    const list = await api.localResources(versionId.value, kind.value);
+    if (seq === localSeq) local.value = list;
   } catch (e) {
-    error.value = errText(e);
+    if (seq === localSeq) error.value = errText(e);
   } finally {
-    localLoading.value = false;
+    if (seq === localSeq) localLoading.value = false;
   }
 }
 
@@ -256,6 +304,19 @@ function formatCount(n: number) {
           <button class="btn primary">{{ $t("resources.searchBtn") }}</button>
         </form>
 
+        <div v-if="translated && kind === 'mod'" class="search">
+          <span>{{ $t("resources.translated", { en: translated }) }}</span>
+          <button class="btn small" @click="choose('')">{{ $t("resources.original") }}</button>
+          <template v-if="candidates.length">
+            <span class="muted">{{ $t("resources.alternatives") }}</span>
+            <button v-for="m in candidates" :key="m.zh" class="btn small" @click="choose(m.en)">{{ locale === 'zh-CN' ? `${m.zh} · ${m.en}` : m.en }}</button>
+          </template>
+        </div>
+        <div v-else-if="suggestEnglish" class="search">
+          {{ $t("resources.englishHint") }}
+          <button class="btn small" @click="source = 'klpbbs'">{{ $t("resources.klpbbs") }}</button>
+        </div>
+
         <div v-if="isModpack" class="memorial">
           <span>{{ $t("resources.memorialAsk") }}</span>
           <button class="btn small primary" @click="openMemorial">{{ $t("resources.memorialGo") }} →</button>
@@ -273,7 +334,7 @@ function formatCount(n: number) {
                 <div v-else class="icon-placeholder">{{ p.title.slice(0, 1) }}</div>
               </td>
               <td>
-                <a class="title" @click="open(p.pageUrl)">{{ p.title }}</a>
+                <a class="title" @click="open(p.pageUrl)">{{ source === 'klpbbs' ? p.title : title(p.title, p.slug) }}</a>
                 <span class="muted by">{{ $t("themeImport.by", { author: p.author }) }}</span>
                 <span v-if="source === 'klpbbs'" class="muted by">{{ p.source === "curseforge" ? "CurseForge" : "Modrinth" }}</span>
                 <div class="desc">{{ p.description }}</div>
@@ -316,7 +377,7 @@ function formatCount(n: number) {
           <tbody>
             <tr v-for="r in local" :key="r.filename" :class="{ disabled: !r.enabled }">
               <td>
-                <b>{{ r.title ?? r.filename }}</b>
+                <b>{{ r.title ? title(r.title, r.slug) : r.filename }}</b>
                 <span v-if="r.version" class="muted ver">{{ r.version }}</span>
                 <span v-if="!r.enabled" class="tag off">{{ $t("resources.disabledTag") }}</span>
                 <span v-if="compat[r.filename]" class="compat" :class="'st-' + compat[r.filename].status" :title="compat[r.filename].notes.join($t('common.listSep'))">

@@ -17,13 +17,18 @@ struct Envelope {
 
 #[derive(Deserialize)]
 struct Page {
-    items: Vec<Resource>,
+    items: Vec<Value>,
     pagination: Pagination,
 }
 
 #[derive(Deserialize)]
 struct Pagination {
     total: u64,
+}
+
+/// 目录里有的条目把作者、简介写成 null，当成没填
+fn or_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> std::result::Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -33,17 +38,17 @@ struct Resource {
     source_id: String,
     slug: String,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     author: String,
     icon_url: Option<String>,
     source_url: Option<String>,
     #[serde(default)]
     downloads: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     categories: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     updated_at: String,
 }
 
@@ -98,6 +103,29 @@ impl Resource {
     }
 }
 
+/// 个别条目不合格就跳过，不能让一条坏数据毁掉整页结果
+fn projects(items: Vec<Value>) -> Vec<Project> {
+    items.into_iter().filter_map(|v| serde_json::from_value::<Resource>(v).ok()?.into_project().ok()).collect()
+}
+
+/// 接口没有相关度排序，简介里提到搜索词的热门模组会排在前面；这一页里把名字对得上的提前
+fn name_matches_first(hits: &mut [Project], query: &str) {
+    let q = query.trim().to_lowercase();
+    let slug = q.replace('\'', "").split_whitespace().collect::<Vec<_>>().join("-");
+    if slug.is_empty() {
+        return;
+    }
+    hits.sort_by_key(|p| {
+        if p.slug == slug {
+            0
+        } else if p.slug.contains(&slug) || p.title.to_lowercase().contains(&q) {
+            1
+        } else {
+            2
+        }
+    });
+}
+
 pub async fn search(client: &reqwest::Client, query: &SearchQuery) -> Result<SearchPage> {
     if query.query.chars().count() > 100 {
         return Err(Error::Other("KLPBBS 搜索词不能超过 100 个字符".into()));
@@ -145,7 +173,11 @@ pub async fn search(client: &reqwest::Client, query: &SearchQuery) -> Result<Sea
         return Err(Error::Other("KLPBBS 资源目录返回了错误状态".into()));
     }
     let page = envelope.data.ok_or_else(|| Error::Other("KLPBBS 资源目录未返回数据".into()))?;
-    Ok(SearchPage { total: page.pagination.total, hits: page.items.into_iter().map(Resource::into_project).collect::<Result<_>>()? })
+    let mut hits = projects(page.items);
+    if matches!(query.sort, SortBy::Relevance) {
+        name_matches_first(&mut hits, &query.query);
+    }
+    Ok(SearchPage { total: page.pagination.total, hits })
 }
 
 #[cfg(test)]
@@ -178,5 +210,32 @@ mod tests {
         assert!(resource("curseforge", "../238222").into_project().is_err());
         assert!(resource("modrinth", "project/version").into_project().is_err());
         assert!(resource("curseforge", "").into_project().is_err());
+    }
+
+    #[test]
+    fn null_fields_are_empty_and_a_bad_entry_only_loses_itself() {
+        let good = serde_json::json!({
+            "source": "modrinth", "sourceId": "UT2M39wf", "slug": "copycats", "name": "伪装方块",
+            "author": null, "summary": null, "categories": null, "updatedAt": null, "downloads": 5
+        });
+        let bad_id = serde_json::json!({"source": "curseforge", "sourceId": "../1", "slug": "x", "name": "x"});
+        let unknown_source = serde_json::json!({"source": "elsewhere", "sourceId": "1", "slug": "x", "name": "x"});
+        let hits = projects(vec![unknown_source, good, bad_id]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].title.as_str(), hits[0].author.as_str()), ("伪装方块", ""));
+    }
+
+    #[test]
+    fn relevance_moves_name_matches_to_the_front_and_keeps_the_rest_in_order() {
+        let item = |slug: &str, name: &str| serde_json::json!({"source": "modrinth", "sourceId": "a", "slug": slug, "name": name});
+        let list = || projects(vec![item("xaeros-minimap", "小地图"), item("flashback", "Flashback"), item("create-deco", "装饰"), item("create", "机械动力")]);
+        let order = |q: &str| {
+            let mut hits = list();
+            name_matches_first(&mut hits, q);
+            hits.into_iter().map(|p| p.slug).collect::<Vec<_>>()
+        };
+        assert_eq!(order("Create"), ["create", "create-deco", "xaeros-minimap", "flashback"]);
+        assert_eq!(order("Xaero's Minimap")[0], "xaeros-minimap");
+        assert_eq!(order(" "), ["xaeros-minimap", "flashback", "create-deco", "create"]);
     }
 }

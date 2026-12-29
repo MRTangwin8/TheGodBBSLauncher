@@ -34,6 +34,46 @@ use crate::engine::mirror::{self, Source, SourcePref};
 pub struct RunningGame {
     pub version_id: String,
     pub kill: Option<oneshot::Sender<()>>,
+    pub game_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Launch,
+    Maintenance,
+}
+
+#[derive(Default)]
+struct DirectoryUses(std::sync::Mutex<HashMap<PathBuf, (Use, usize)>>);
+
+struct DirectoryGuard {
+    uses: Arc<DirectoryUses>,
+    dir: PathBuf,
+}
+
+impl DirectoryUses {
+    fn enter(self: &Arc<Self>, dir: &std::path::Path, kind: Use) -> Option<DirectoryGuard> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (active, count) = entries.entry(dir.clone()).or_insert((kind, 0));
+        if *active != kind {
+            return None;
+        }
+        *count += 1;
+        Some(DirectoryGuard { uses: self.clone(), dir })
+    }
+}
+
+impl Drop for DirectoryGuard {
+    fn drop(&mut self) {
+        let mut entries = self.uses.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, count)) = entries.get_mut(&self.dir) {
+            *count -= 1;
+            if *count == 0 {
+                entries.remove(&self.dir);
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -66,6 +106,7 @@ pub struct AppState {
     pub multiplayer: Mutex<Option<multiplayer::MpSession>>,
     /// 有任务时点了关闭，界面正在问用户要不要关，见 `settings::on_close_requested`
     pub closing: AtomicBool,
+    directory_uses: Arc<DirectoryUses>,
 }
 
 /// 商店版（MSIX）往 AppData 写的文件会被重定向到应用私有目录：启动器自己读得到，
@@ -99,15 +140,11 @@ impl JobGuard<'_> {
     pub async fn run<T>(&self, fut: impl std::future::Future<Output = crate::engine::Result<T>>) -> crate::engine::Result<T> {
         let r = cancel::scope(self.token.clone(), fut).await;
         match r {
+            // 已经进入换文件阶段，晚到的取消不能盖掉回滚结果和旧文件位置。
+            Err(crate::engine::Error::Coded { key: "resource.swap" | "resource.rollback", .. }) => r,
             Err(_) if self.token.is_cancelled() => Err(cancel::error()),
             r => r,
         }
-    }
-}
-
-impl JobGuard<'_> {
-    pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled()
     }
 }
 
@@ -158,7 +195,23 @@ impl AppState {
             pending_launch: std::sync::Mutex::new(None),
             multiplayer: Mutex::new(None),
             closing: AtomicBool::new(false),
+            directory_uses: Arc::default(),
         }
+    }
+
+    fn launching(&self, dir: &std::path::Path) -> crate::engine::Result<DirectoryGuard> {
+        self.directory_uses.enter(dir, Use::Launch).ok_or_else(|| {
+            crate::engine::Error::coded("maintaining", &[], "正在处理存档、修改服务器列表或替换资源文件，请等操作完成再启动游戏")
+        })
+    }
+
+    async fn maintain(&self, dir: &std::path::Path, busy: crate::engine::Error) -> crate::engine::Result<DirectoryGuard> {
+        // 先挡住新启动，再查已经登记的游戏；启动方在登记进 games 后才放行维护。
+        let Some(guard) = self.directory_uses.enter(dir, Use::Maintenance) else { return Err(busy) };
+        if self.games.lock().await.values().any(|g| g.game_dir == guard.dir) {
+            return Err(busy);
+        }
+        Ok(guard)
     }
 
     /// 启动 / 安装类命令开头调用：迁移游戏目录时拒绝
@@ -213,6 +266,50 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let vault = crate::engine::auth::vault::Vault::from_key(&[0; 32]);
+        let accounts = AccountStore::load(dir.join("accounts.json"), vault);
+        AppState::new(Settings::default(), dir.join("settings.json"), dir.to_owned(), accounts)
+    }
+
+    #[tokio::test]
+    async fn directory_guards_cover_launch_and_running_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let state = test_state(dir);
+        let busy = || crate::engine::Error::Other("游戏在运行".into());
+        let a = state.launching(dir).unwrap();
+        let b = state.launching(dir).unwrap();
+        drop(a);
+        assert!(state.maintain(dir, busy()).await.is_err());
+        assert!(state.maintain(&dir.join("other"), busy()).await.is_ok());
+        state.games.lock().await.insert("run".into(), RunningGame { game_dir: b.dir.clone(), version_id: "a".into(), kill: None });
+        drop(b);
+        assert!(state.maintain(dir, busy()).await.is_err());
+        state.games.lock().await.clear();
+        let a = state.maintain(dir, busy()).await.unwrap();
+        let b = state.maintain(dir, busy()).await.unwrap();
+        drop(a);
+        assert!(state.launching(dir).is_err());
+        drop(b);
+        assert!(state.launching(dir).is_ok());
+    }
+
+    #[tokio::test]
+    async fn late_cancel_keeps_success_and_rollback_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_state(temp.path());
+        let job = state.cancellable("资源更新");
+        let result = job.run(async {
+            state.cancel_job("资源更新");
+            Ok(crate::engine::download::DownloadReport { downloaded: 1, ..Default::default() })
+        }).await.unwrap();
+        assert_eq!(result.downloaded, 1);
+        let error = crate::engine::Error::coded("resource.rollback", &[], "旧文件在 old");
+        let result = job.run(async { Err::<(), _>(error) }).await;
+        assert_eq!(result.unwrap_err().to_string(), "旧文件在 old");
+    }
 
     #[test]
     fn store_edition_keeps_runtime_out_of_appdata() {

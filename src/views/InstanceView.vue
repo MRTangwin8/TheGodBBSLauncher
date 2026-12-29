@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ask } from "../utils";
+import { notice } from "../dialogs";
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -12,7 +13,7 @@ import { formatBytes, formatDuration, loaderLabel, timeAgo } from "../utils";
 import ScreenshotGallery from "../components/instance/ScreenshotGallery.vue";
 import PackList from "../components/instance/PackList.vue";
 import ServerList from "../components/instance/ServerList.vue";
-import { errText, locale, t } from "../i18n";
+import { errKey, errText, locale, t } from "../i18n";
 
 // 版本管理 → 管理：单个版本的 Java / 内存 / 参数、模组、存档
 const route = useRoute();
@@ -118,17 +119,35 @@ async function saveSettings() {
 const mods = ref<LocalResource[] | null>(null);
 const modsBusy = ref(false);
 const modFilter = ref("");
+const displayName = ref<typeof import("../mod-search").displayName>();
+watch([tab, locale], async () => {
+  if (tab.value === "mods" && locale.value === "zh-CN") displayName.value = (await import("../mod-search")).displayName;
+}, { immediate: true });
+function modTitle(m: LocalResource) {
+  const title = m.title ?? m.filename.replace(/\.disabled$/, "");
+  const zh = locale.value === "zh-CN" && m.slug && displayName.value?.(m.slug);
+  return zh && !title.includes(zh) ? `${zh} ${title}` : title;
+}
 const shownMods = computed(() => {
   const q = modFilter.value.trim().toLowerCase();
-  return (mods.value ?? []).filter((m) => !q || m.filename.toLowerCase().includes(q) || m.title?.toLowerCase().includes(q));
+  return (mods.value ?? []).filter((m) => !q || m.filename.toLowerCase().includes(q) || modTitle(m).toLowerCase().includes(q));
 });
 const enabledCount = computed(() => (mods.value ?? []).filter((m) => m.enabled).length);
 
+watch(() => versions.resourcesRevision, () => {
+  updates.value = null;
+  if (tab.value === "mods") loadMods();
+  else mods.value = null;
+});
+
 async function loadMods() {
+  const revision = versions.resourcesRevision;
   modsBusy.value = true;
   try {
-    mods.value = await api.localResources(id.value, "mod");
+    const list = await api.localResources(id.value, "mod");
+    if (revision === versions.resourcesRevision) mods.value = list;
   } catch (e) {
+    if (revision !== versions.resourcesRevision) return;
     mods.value = [];
     fail(e);
   } finally {
@@ -140,6 +159,7 @@ async function toggleMod(m: LocalResource) {
   try {
     m.filename = await api.localResourceToggle(id.value, "mod", m.filename, !m.enabled);
     m.enabled = !m.enabled;
+    updates.value = null;
   } catch (e) {
     fail(e);
   }
@@ -150,13 +170,16 @@ const updates = ref<ModUpdate[] | null>(null);
 const picked = ref(new Set<string>());
 const checking = ref(false);
 const updating = ref(false);
+const planning = ref(false);
 const unknownCount = ref(0);
 const updateFor = computed(() => new Map((updates.value ?? []).map((u) => [u.filename, u])));
 
 async function checkUpdates() {
+  const revision = versions.resourcesRevision;
   checking.value = true;
   try {
     const r = await api.modUpdates(id.value);
+    if (revision !== versions.resourcesRevision) return;
     unknownCount.value = r.unknown;
     updates.value = r.updates;
     // 默认勾选正式版，测试版让人自己决定
@@ -175,50 +198,91 @@ function togglePick(u: ModUpdate) {
   picked.value = s;
 }
 
+function updateProblems(plan: InstallPlan, chosen: ModUpdate[]) {
+  const problems = new Map<string, string[]>();
+  for (const item of plan.items) {
+    const reasons = [];
+    if (item.compat?.status === "problem") reasons.push(item.compat.problems.join(t("common.listSep")) || t("resource.compatBad"));
+    if (item.incompatible.length) reasons.push(t("resource.incompatible", { list: item.incompatible.join(t("common.listComma")) }));
+    if (item.unresolved.length) reasons.push(t("resource.unresolved", { list: item.unresolved.join(t("common.listComma")) }));
+    if (!reasons.length) continue;
+    for (const filename of item.roots) {
+      const root = chosen.find((u) => u.filename === filename);
+      if (!root) continue;
+      const name = item.requiredBy ? root.title + " → " + item.title : root.title;
+      const lines = problems.get(filename) ?? [];
+      lines.push(name + ": " + reasons.join(t("common.listSep")));
+      problems.set(filename, lines);
+    }
+  }
+  return problems;
+}
+
 async function applyUpdates() {
-  const chosen = (updates.value ?? []).filter((u) => picked.value.has(u.filename) && u.latest.file);
+  if (planning.value || updating.value || checking.value || running.value) return;
+  let chosen = (updates.value ?? []).filter((u) => picked.value.has(u.filename) && u.latest.file);
   if (!chosen.length) return;
-  const plan: InstallPlan = {
-    items: chosen.map((u) => ({
-      source: u.latest.source,
-      projectId: u.projectId,
-      title: u.title,
-      versionId: u.latest.id,
-      versionNumber: u.latest.versionNumber,
-      // 原来禁用着的，新版也保持禁用
-      file: { ...u.latest.file!, filename: u.enabled ? u.latest.file!.filename : `${u.latest.file!.filename}.disabled` },
-      requiredBy: null,
-      replaces: [u.filename],
-      compat: null,
-      note: null,
-      alternative: null,
-    })),
-    alreadyInstalled: [],
-    unresolved: [],
-    optional: [],
-    incompatible: [],
-  };
-  const jobId = t("instance.updateJob", { n: chosen.length, id: id.value });
-  const job = versions.startJob(jobId);
-  updating.value = true;
+  const versionId = id.value;
+  planning.value = true;
+  message.value = null;
+  const jobId = t("instance.updateJob", { n: chosen.length, id: versionId });
+  const job = versions.startJob(jobId, true);
   try {
-    const r = await api.resourceInstall(jobId, "mod", id.value, plan);
-    job.report = r;
-    job.status = r.failed.length ? "failed" : "done";
-    if (r.failed.length) {
-      job.error = t("progress.filesFailed", { n: r.failed.length, reason: r.failed[0].reason });
-      message.value = { ok: false, text: t("instance.updateFailed", { n: r.failed.length }) };
-    } else {
-      message.value = { ok: true, text: t("instance.updated", { n: chosen.length }) };
+    for (let round = 1; round <= 5; round++) {
+      if (job.cancelling) return;
+      job.cancellable = true;
+      job.progress = null;
+      const plan = await api.modUpdatePlan(jobId, versionId, chosen.map(({ latest, filename, enabled }) => ({ resource: latest, filename, enabled })));
+      if (job.cancelling) return;
+      job.cancellable = false;
+      const problems = updateProblems(plan, chosen);
+      if (problems.size) {
+        const details = [...new Set([...problems.values()].flat())].join("\n") + "\n\n";
+        if (problems.size === chosen.length) {
+          if (!(await ask(details + t("instance.updateAnyway")))) return;
+        } else {
+          if (round === 5) {
+            await notice(details + t("instance.noSafeUpdates"));
+            return;
+          }
+          if (!(await ask(details + t("instance.skipUpdates", { n: chosen.length - problems.size })))) return;
+          chosen = chosen.filter((u) => !problems.has(u.filename));
+          continue;
+        }
+      }
+      const deps = plan.items.filter((i) => i.requiredBy !== null).map((i) => i.title + " " + i.versionNumber);
+      if (deps.length && !(await ask(t("instance.addDependencies", { list: deps.join("\n") })))) return;
+      if (job.cancelling) return;
+      planning.value = false;
+      updating.value = true;
+      job.cancellable = true;
+      job.progress = null;
+      const r = await api.resourceInstall(jobId, "mod", versionId, plan);
+      job.report = r;
+      job.status = r.failed.length ? "failed" : "done";
+      if (r.failed.length) {
+        job.error = t("progress.filesFailed", { n: r.failed.length, reason: r.failed[0].reason });
+        message.value = { ok: false, text: t("instance.updateFailed", { reason: job.error }) };
+      } else {
+        message.value = { ok: true, text: t("instance.updated", { n: plan.items.filter((i) => i.requiredBy === null).length }) };
+        updates.value = null;
+        await loadMods();
+      }
+      return;
     }
   } catch (e) {
+    const key = errKey(e);
+    const reason = errText(e);
+    if (key === "err.cancelled") return;
     job.status = "failed";
-    job.error = errText(e);
-    fail(e);
+    job.cancelling = false;
+    job.error = reason;
+    const specific = ["err.resource.rollback", "err.resource.swap", "err.resource.running"].includes(key);
+    message.value = { ok: false, text: specific ? reason : t("instance.updateFailed", { reason }) };
   } finally {
+    if (job.status === "running") versions.dismiss(jobId);
+    planning.value = false;
     updating.value = false;
-    updates.value = null;
-    await loadMods();
   }
 }
 
@@ -227,6 +291,7 @@ async function deleteMod(m: LocalResource) {
   try {
     await api.localResourceDelete(id.value, "mod", m.filename);
     mods.value = (mods.value ?? []).filter((x) => x !== m);
+    updates.value = null;
   } catch (e) {
     fail(e);
   }
@@ -376,7 +441,7 @@ function fullTime(unix: number) {
         <div class="row">
           <span class="label" />
           <span class="field"><span class="line">
-            <button class="btn primary" :disabled="saving || !dirty" @click="saveSettings">{{ saving ? $t("instance.saving") : $t("common.save") }}</button>
+            <button class="btn primary" :disabled="saving || planning || updating || !dirty" @click="saveSettings">{{ saving ? $t("instance.saving") : $t("common.save") }}</button>
             <button class="btn" :disabled="saving || !dirty" @click="form = { ...info.settings }">{{ $t("instance.revert") }}</button>
           </span></span>
         </div>
@@ -387,7 +452,7 @@ function fullTime(unix: number) {
         <div class="box-body bar">
           <input v-model="modFilter" class="input grow" :placeholder="$t('instance.searchMods')" />
           <button class="btn small" :disabled="modsBusy" @click="loadMods">{{ $t("common.refresh") }}</button>
-          <button class="btn small" :disabled="checking || updating || !mods?.length" @click="checkUpdates">{{ checking ? $t("settings.checking") : $t("settings.checkUpdate") }}</button>
+          <button class="btn small" :disabled="checking || planning || updating || !mods?.length" @click="checkUpdates">{{ checking ? $t("settings.checking") : $t("settings.checkUpdate") }}</button>
           <button class="btn small" @click="openFolder(sub('mods'))">{{ $t("instance.openMods") }}</button>
           <RouterLink :to="{ path: '/resources', query: { version: id } }" class="btn small primary">{{ $t("instance.downloadMods") }}</RouterLink>
         </div>
@@ -399,13 +464,13 @@ function fullTime(unix: number) {
             <div class="line">
               <b>{{ $t("instance.updatesFound", { n: updates.length }) }}</b>
               <span class="muted small grow">{{ $t("instance.updatesHint") }}</span>
-              <button class="btn small" @click="updates = null">{{ $t("common.collapse") }}</button>
-              <button class="btn small primary" :disabled="!picked.size || updating || running" :title="running ? $t('instance.quitFirst') : ''" @click="applyUpdates">
-                {{ updating ? $t("update.updating") : $t("instance.updateSelected", { n: picked.size }) }}
+              <button class="btn small" :disabled="planning || updating" @click="updates = null">{{ $t("common.collapse") }}</button>
+              <button class="btn small primary" :disabled="!picked.size || checking || planning || updating || running" :title="running ? $t('instance.quitFirst') : ''" @click="applyUpdates">
+                {{ planning ? $t("settings.checking") : updating ? $t("update.updating") : $t("instance.updateSelected", { n: picked.size }) }}
               </button>
             </div>
             <label v-for="u in updates" :key="u.filename" class="check up-row">
-              <input type="checkbox" :checked="picked.has(u.filename)" @change="togglePick(u)" />
+              <input type="checkbox" :disabled="planning || updating" :checked="picked.has(u.filename)" @change="togglePick(u)" />
               <b>{{ u.title }}</b>
               <span class="muted small">{{ u.current }} → </span><span class="ok-text small">{{ u.latest.versionNumber }}</span>
               <span class="muted small">{{ u.latest.source === "curseforge" ? "CurseForge" : "Modrinth" }}</span>
@@ -425,7 +490,7 @@ function fullTime(unix: number) {
           <tbody>
             <tr v-for="m in shownMods" :key="m.filename" :class="{ off: !m.enabled }">
               <td>
-                <b>{{ m.title ?? m.filename.replace(/\.disabled$/, "") }}</b>
+                <b>{{ modTitle(m) }}</b>
                 <span v-if="m.version" class="muted small ver">{{ m.version }}</span>
                 <span v-if="!m.enabled" class="tag off-tag">{{ $t("resources.disabledTag") }}</span>
                 <span v-if="updateFor.get(m.filename)" class="tag new-tag">{{ $t("instance.updatable") }}</span>
@@ -433,8 +498,8 @@ function fullTime(unix: number) {
               </td>
               <td class="num muted">{{ formatBytes(m.size) }}</td>
               <td class="num"><span class="row-actions">
-                <button class="btn small" :disabled="running" :title="running ? $t('instance.quitFirst') : ''" @click="toggleMod(m)">{{ m.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
-                <button class="btn small" :disabled="running" @click="deleteMod(m)">{{ $t("common.delete") }}</button>
+                <button class="btn small" :disabled="running || planning || updating || checking" :title="running ? $t('instance.quitFirst') : ''" @click="toggleMod(m)">{{ m.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
+                <button class="btn small" :disabled="running || planning || updating || checking" @click="deleteMod(m)">{{ $t("common.delete") }}</button>
               </span></td>
             </tr>
             <tr v-if="modsBusy && !mods"><td colspan="3" class="muted">{{ $t("instance.readingMods") }}</td></tr>
@@ -446,6 +511,7 @@ function fullTime(unix: number) {
       <!-- 资源包 / 光影 -->
       <PackList
         v-else-if="tab === 'resourcepacks' || tab === 'shaders'"
+        :key="versions.resourcesRevision"
         :version-id="id"
         :game-dir="info.gameDir"
         :kind="tab === 'shaders' ? 'shader' : 'resourcepack'"
@@ -477,7 +543,7 @@ function fullTime(unix: number) {
               <td class="num muted">{{ timeAgo(w.modified) }}</td>
               <td class="num muted">{{ formatBytes(w.size) }}</td>
               <td class="num"><span class="row-actions">
-                <button class="btn small" :disabled="!!savesBusy" @click="backupWorld(w)">{{ savesBusy === w.folder ? $t("instance.backingUp") : $t("instance.backup") }}</button>
+                <button class="btn small" :disabled="!!savesBusy || running" :title="running ? $t('instance.quitFirst') : ''" @click="backupWorld(w)">{{ savesBusy === w.folder ? $t("instance.backingUp") : $t("instance.backup") }}</button>
               </span></td>
             </tr>
             <tr v-if="worlds && !worlds.length"><td colspan="4" class="muted">{{ $t("instance.noWorlds") }}</td></tr>
@@ -497,7 +563,7 @@ function fullTime(unix: number) {
               <td class="num muted">{{ formatBytes(b.size) }}</td>
               <td class="num"><span class="row-actions">
                 <button class="btn small" :disabled="!!savesBusy || running" :title="running ? $t('instance.quitFirst') : ''" @click="restore(b)">{{ savesBusy === b.file ? $t("instance.restoring") : $t("instance.restore") }}</button>
-                <button class="btn small" :disabled="!!savesBusy" @click="deleteBackup(b)">{{ $t("common.delete") }}</button>
+                <button class="btn small" :disabled="!!savesBusy || running" :title="running ? $t('instance.quitFirst') : ''" @click="deleteBackup(b)">{{ $t("common.delete") }}</button>
               </span></td>
             </tr>
             <tr v-if="!backups.length"><td colspan="4" class="muted">{{ $t("instance.noBackups") }}</td></tr>

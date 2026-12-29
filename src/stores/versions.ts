@@ -30,6 +30,7 @@ export const useVersionsStore = defineStore("versions", () => {
   const manifest = ref<VersionManifest | null>(null);
   const manifestError = ref<string | null>(null);
   const installed = ref<InstalledVersion[]>([]);
+  const resourcesRevision = ref(0);
   const jobs = reactive<Record<string, InstallJob>>({});
   let floorCounter = 0;
 
@@ -134,5 +135,5 @@ export const useVersionsStore = defineStore("versions", () => {
     return jobs[versionId];
   }
 
-  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, repair, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob };
+  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, repair, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob, resourcesRevision };
 });

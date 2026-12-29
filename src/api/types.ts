@@ -414,6 +414,9 @@ export interface PlanItem {
   compat: CompatReport | null;
   note: string | null;
   alternative: ResourceVersion | null;
+  roots: string[];
+  incompatible: string[];
+  unresolved: string[];
 }
 
 export interface CompatReport {
@@ -442,7 +445,25 @@ export interface TargetInfo {
   curseforgeViaMirror: boolean;
 }
 
+export interface Dropped {
+  path: string;
+  filename: string;
+  kind: ResourceKind | "unknownJar" | "optifine" | "installer" | "datapack" | "world" | "unsupported";
+  name: string;
+  modId: string | null;
+  loaders: LoaderKind[];
+  size: number;
+  issue: string | null;
+  compat: CompatReport | null;
+  replaces: string[];
+  installed: boolean;
+  hash: string;
+}
+
+export type DropSelection = Pick<Dropped, "path" | "kind" | "hash" | "replaces"> & { allowUnknown: boolean };
+
 export interface LocalResource {
+  slug: string | null;
   filename: string;
   enabled: boolean;
   size: number;
@@ -460,6 +481,12 @@ export interface ModUpdate {
   /** 现在装的版本号 */
   current: string;
   latest: ResourceVersion;
+}
+
+export interface UpdateRoot {
+  resource: ResourceVersion;
+  filename: string;
+  enabled: boolean;
 }
 
 export interface UpdateCheck {

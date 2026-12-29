@@ -10,6 +10,7 @@ import { setupI18n, t } from "./i18n";
 import { ask } from "./utils";
 import ProgressFloat from "./components/ProgressFloat.vue";
 import ModpackImportDialog from "./components/ModpackImportDialog.vue";
+import DropInstallDialog from "./components/DropInstallDialog.vue";
 import ThemeImportDialog from "./components/ThemeImportDialog.vue";
 import UpdateDialog from "./components/UpdateDialog.vue";
 import OnboardingDialog from "./components/OnboardingDialog.vue";
@@ -30,6 +31,22 @@ const accounts = useAccountsStore();
 const modpack = useModpackStore();
 const launcher = useLauncher();
 const onboardClosed = ref(false);
+const dropPaths = ref<string[]>([]);
+const dropBusy = ref(false);
+const batch = ref(0);
+
+function dropped(paths: string[]) {
+  if (dropBusy.value || !paths.length) return;
+  const theme = paths.find((p) => /\.godtheme$/i.test(p));
+  if (theme) pendingThemeImport.value = theme;
+  dropPaths.value = paths.filter((p) => !/\.godtheme$/i.test(p));
+  batch.value++;
+}
+
+function importPack(path: string) {
+  dropPaths.value = [];
+  modpack.importPath = path;
+}
 
 // Ctrl+Enter（macOS 是 ⌘+Enter）直接启动当前选中的版本。在输入框、弹窗里不触发，免得误启动
 function onKey(e: KeyboardEvent) {
@@ -79,18 +96,18 @@ onMounted(() => {
     // 有任务在跑时点了关闭：后端先拦下，这里问清楚
     onCloseRequested(async () => api.closeAnswer(await ask(t("win.closeBusy"))));
   }
-  // 把整合包或主题文件拖进窗口直接导入
+  // 浏览器只能拿到文件名，走预览数据。桌面端由后端按内容判断。
   if (inTauri) {
     getCurrentWebview().onDragDropEvent((e) => {
-      if (e.payload.type !== "drop") return;
-      const theme = e.payload.paths.find((p) => /\.godtheme$/i.test(p));
-      if (theme) {
-        pendingThemeImport.value = theme;
-        return;
-      }
-      const file = e.payload.paths.find((p) => /\.(mrpack|zip)$/i.test(p));
-      if (file) modpack.importPath = file;
+      if (e.payload.type === "drop") dropped(e.payload.paths);
     });
+  } else {
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropped(Array.from(e.dataTransfer?.files ?? [], (f) => f.name));
+    });
+    if (location.search.includes("mockDrop")) dropped(["sodium.jar", "forge-example.jar", "old-core.jar", "shaders.zip", "assets.zip", "data.zip", "example.mrpack"]);
   }
 });
 </script>
@@ -100,6 +117,8 @@ onMounted(() => {
   <ProgressFloat />
   <CrashNotice />
   <TextDialog />
+  <DropInstallDialog v-if="dropPaths.length && !pendingThemeImport" :key="batch" :paths="dropPaths" :selected="launcher.selected.value"
+    @busy="dropBusy = $event" @pack="importPack" @close="dropPaths = []" />
   <ModpackImportDialog v-if="modpack.importPath" :key="modpack.importPath" :path="modpack.importPath" @close="modpack.importPath = null" />
   <ThemeImportDialog v-if="pendingThemeImport" :key="pendingThemeImport" :path="pendingThemeImport" @close="pendingThemeImport = null" />
   <OnboardingDialog v-if="settings.settings && !settings.settings.onboarded && !onboardClosed" @close="onboardClosed = true" />

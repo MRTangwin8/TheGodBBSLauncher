@@ -8,6 +8,8 @@ import type {
   DeviceCode,
   DirStats,
   DownloadReport,
+  Dropped,
+  DropSelection,
   ExportEntry,
   ExportOptions,
   ExportSummary,
@@ -29,6 +31,7 @@ import type {
   LocalCompat,
   LocalResource,
   UpdateCheck,
+  UpdateRoot,
   ResourceKind,
   ResourceSource,
   ResourceVersion,
@@ -120,6 +123,9 @@ export const api = {
     call<DownloadReport>("resource_install", { jobId, kind, versionId, plan }),
   localResources: (versionId: string, kind: ResourceKind) => call<LocalResource[]>("local_resources", { versionId, kind }),
   modUpdates: (versionId: string) => call<UpdateCheck>("mod_updates", { versionId }),
+  modUpdatePlan: (jobId: string, versionId: string, updates: UpdateRoot[]) => call<InstallPlan>("mod_update_plan", { jobId, versionId, updates }),
+  inspectDropped: (paths: string[], versionId: string | null = null) => call<Dropped[]>("inspect_dropped", { paths, versionId }),
+  installDropped: (jobId: string, versionId: string, items: DropSelection[]) => call<DownloadReport>("install_dropped", { jobId, versionId, items }),
   localResourceToggle: (versionId: string, kind: ResourceKind, filename: string, enabled: boolean) =>
     call<string>("local_resource_toggle", { versionId, kind, filename, enabled }),
   localResourceDelete: (versionId: string, kind: ResourceKind, filename: string) =>

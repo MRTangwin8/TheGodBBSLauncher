@@ -189,6 +189,11 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
     let settings = state.settings.read().await.clone();
     let platform = Platform::current();
     let game = GameDir::new(settings.game_dir.clone());
+    if !crate::engine::safepath::name_ok(&version_id) {
+        return Err(Error::VersionNotFound(version_id));
+    }
+    let game_dir = instance::game_dir(&game, &version_id, settings.isolate_versions);
+    let launching = state.launching(&game_dir)?;
 
     let reporter = |stage: Stage| -> Arc<dyn Fn(Progress) + Send + Sync> {
         let (app, version_id) = (app.clone(), version_id.clone());
@@ -272,7 +277,6 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
         }
         None => Vec::new(),
     };
-    let game_dir = instance::game_dir(&game, &version.id, settings.isolate_versions);
     if let Some(lang) = game_language.as_deref() {
         // 写不进去也不影响启动，游戏会用默认的英文
         let _ = launch::options::seed_language(&game_dir, lang, version.release_time.as_deref());
@@ -333,7 +337,8 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
     };
 
     let (kill_tx, kill_rx) = oneshot::channel();
-    state.games.lock().await.insert(run_id.clone(), RunningGame { version_id: version_id.clone(), kill: Some(kill_tx) });
+    state.games.lock().await.insert(run_id.clone(), RunningGame { version_id: version_id.clone(), kill: Some(kill_tx), game_dir: launching.dir.clone() });
+    drop(launching);
     let exit = ExitContext {
         run_id: run_id.clone(),
         version_id: version_id.clone(),

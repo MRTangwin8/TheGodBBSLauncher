@@ -7,6 +7,7 @@ pub mod local;
 pub mod modrinth;
 pub mod resolve;
 pub mod klpbbs;
+pub mod dropin;
 
 use serde::{Deserialize, Serialize};
 

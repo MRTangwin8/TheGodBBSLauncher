@@ -111,6 +111,12 @@ src/
 - **分享日志**（`engine/logshare.rs`）：上传到 mclo.gs，前端先 `ask` 确认；上传前换掉用户目录、只留结尾 24000 行。只认 `https://mclo.gs/` 开头的返回链接。
 - **公告栏**：`engine/announce.rs` 启动时从仓库根目录的 `announcements.json` 拉一次（运行期间不拉），格式、发布方法、限制见 [docs/ANNOUNCEMENTS.md](docs/ANNOUNCEMENTS.md)。内容全部当纯文本、链接只放行 http(s)；提交公告时在提交说明里写 `[skip ci]`，免得白白跑一次构建。
 
+### 资源安装与模组中文名
+- 下载、批量更新和拖入共用 `engine/resources/resolve/transaction.rs`：在目标盘 `.godbbs-staging` 备齐文件，拿换入锁后复核，整批成功才清旧文件；回滚失败保留 `old`。批量更新用 `mod_update_plan` 合并前置。
+- 目录占用按实际游戏目录登记（共享目录也算）：启动用 `launching`，替换资源、维护存档等用 `maintain`，守卫覆盖实际写入；长任务另用 `begin_task` 防迁移。
+- 拖入由 `dropin.rs` 按内容识别，安装时复查暂存副本、主模组 id 和替换清单，不能信前端给的类型或路径。浏览器加 `?mockDrop` 看混合拖入。
+- `src/mod-names.json` 每行一条 `{ en, slugs, zh, alias }`，中文名唯一，平台 slug 全小写，未知可留空数组；核对后追加并跑 `tests/mod-search.test.mjs`。表随 `mod-search.ts` 按需加载。
+
 ### 多语言
 - 用 `vue-i18n`：`src/i18n/index.ts` 建实例、解析语言偏好；语言包是 `zh-CN.ts`（原文，也是 key 的标准）、`en.ts`、`ja.ts`，后两个用 `typeof zhCN` 约束，缺 key 时类型检查报错。
 - 模板里用 `$t("ns.key", { n })`，带链接或加粗的句子用 `<i18n-t keypath="…">` 加插槽；`.ts` 里 `import { t } from "./i18n"`。放在 `computed` 或模板里取值，切语言时才会跟着变，别在模块顶层把翻译结果存进常量。

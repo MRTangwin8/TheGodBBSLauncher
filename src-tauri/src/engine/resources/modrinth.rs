@@ -212,15 +212,20 @@ pub async fn version(client: &reqwest::Client, version_id: &str) -> Result<Resou
 }
 
 #[derive(Deserialize)]
-struct MrProject {
+pub(super) struct MrProject {
     id: String,
-    title: String,
+    pub title: String,
+    pub slug: Option<String>,
+}
+
+pub(super) async fn projects(client: &reqwest::Client, ids: &[String]) -> Result<HashMap<String, MrProject>> {
+    let url = with_params("/projects", &[("ids", serde_json::to_string(ids)?)]);
+    let list: Vec<MrProject> = send_json(client, &url, None).await?;
+    Ok(list.into_iter().map(|p| (p.id.clone(), p)).collect())
 }
 
 pub async fn titles(client: &reqwest::Client, ids: &[String]) -> Result<HashMap<String, String>> {
-    let url = with_params("/projects", &[("ids", serde_json::to_string(ids)?)]);
-    let list: Vec<MrProject> = send_json(client, &url, None).await?;
-    Ok(list.into_iter().map(|p| (p.id, p.title)).collect())
+    Ok(projects(client, ids).await?.into_iter().map(|(id, p)| (id, p.title)).collect())
 }
 
 /// 按 SHA1 识别本地文件属于哪个项目：sha1 → (project_id, version_number)

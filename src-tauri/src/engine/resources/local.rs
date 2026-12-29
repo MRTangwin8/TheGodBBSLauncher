@@ -22,6 +22,7 @@ pub struct LocalResource {
     pub size: u64,
     /// 通过 Modrinth 哈希识别到的项目
     pub project_id: Option<String>,
+    pub slug: Option<String>,
     pub title: Option<String>,
     pub version: Option<String>,
 }
@@ -58,6 +59,7 @@ pub fn scan(dir: &Path, kind: ResourceKind) -> Vec<LocalResource> {
                 size: if meta.is_dir() { 0 } else { meta.len() },
                 filename: name,
                 project_id: None,
+                slug: None,
                 title: None,
                 version: None,
             })
@@ -85,10 +87,13 @@ pub async fn list(client: &reqwest::Client, dir: &Path, kind: ResourceKind) -> V
     let sha1s: Vec<String> = by_file.values().cloned().collect();
     let Ok(found) = modrinth::identify(client, &sha1s).await else { return list };
     let ids: Vec<String> = found.values().map(|(p, _)| p.clone()).collect();
-    let titles = modrinth::titles(client, &ids).await.unwrap_or_default();
+    let projects = modrinth::projects(client, &ids).await.unwrap_or_default();
     for r in &mut list {
         if let Some((pid, ver)) = by_file.get(&r.filename).and_then(|h| found.get(h)) {
-            r.title = titles.get(pid).cloned();
+            if let Some(project) = projects.get(pid) {
+                r.title = Some(project.title.clone());
+                r.slug = project.slug.clone();
+            }
             r.project_id = Some(pid.clone());
             r.version = Some(ver.clone());
         }
@@ -190,15 +195,7 @@ async fn curseforge_updates(
     if list.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let paths: Vec<(String, PathBuf)> = list.iter().map(|r| (r.filename.clone(), dir.join(&r.filename))).collect();
-    let fps: Vec<(String, u32)> = tokio::task::spawn_blocking(move || {
-        paths.into_iter().filter_map(|(name, p)| Some((name, curseforge::fingerprint(&std::fs::read(p).ok()?)))).collect()
-    })
-    .await
-    .unwrap_or_default();
-    let matched = curseforge::match_fingerprints(api, &fps.iter().map(|(_, fp)| *fp).collect::<Vec<_>>()).await?;
-    // 文件名 → (项目 id, 当前文件 id)
-    let found: Vec<(String, u64, u64)> = fps.iter().filter_map(|(name, fp)| matched.get(fp).map(|(p, f)| (name.clone(), *p, *f))).collect();
+    let found = matched_files(api, dir, list).await?;
     if found.is_empty() {
         return Ok((vec![], vec![]));
     }
@@ -245,10 +242,37 @@ fn new_update(r: &LocalResource, cur: &ResourceVersion, new: &ResourceVersion) -
     }
 }
 
+async fn matched_files(api: &ResourceApi, dir: &Path, list: &[&LocalResource]) -> Result<Vec<(String, u64, u64)>> {
+    let paths: Vec<(String, PathBuf)> = list.iter().filter_map(|r| Some((r.filename.clone(), safe_path(dir, &r.filename).ok()?))).collect();
+    let token = crate::engine::cancel::current();
+    let fps: Vec<(String, u32)> = tokio::task::spawn_blocking(move || {
+        paths.into_iter().take_while(|_| !token.as_ref().is_some_and(|t| t.is_cancelled()))
+            .filter_map(|(name, p)| Some((name, curseforge::fingerprint(&std::fs::read(p).ok()?)))).collect()
+    })
+    .await
+    .unwrap_or_default();
+    let matched = curseforge::match_fingerprints(api, &fps.iter().map(|(_, fp)| *fp).collect::<Vec<_>>()).await?;
+    // 文件名 → (项目 id, 当前文件 id)
+    let found: Vec<(String, u64, u64)> = fps.iter().filter_map(|(name, fp)| matched.get(fp).map(|(p, f)| (name.clone(), *p, *f))).collect();
+    Ok(found)
+}
+
+pub(super) async fn installed_curseforge(api: &ResourceApi, dir: &Path, list: &[LocalResource]) -> HashMap<String, Vec<String>> {
+    let files: Vec<_> = list.iter().filter(|f| f.size > 0).collect();
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, project, _) in matched_files(api, dir, &files).await.unwrap_or_default() {
+        out.entry(project.to_string()).or_default().push(name);
+    }
+    out
+}
+
 /// 已安装的 Modrinth 项目：project_id → 文件名列表
 pub async fn installed_projects(client: &reqwest::Client, dir: &Path, kind: ResourceKind) -> HashMap<String, Vec<String>> {
-    let list = scan(dir, kind);
-    let by_file = hashes(dir, &list).await;
+    installed_modrinth(client, dir, &scan(dir, kind)).await
+}
+
+pub(super) async fn installed_modrinth(client: &reqwest::Client, dir: &Path, list: &[LocalResource]) -> HashMap<String, Vec<String>> {
+    let by_file = hashes(dir, list).await;
     let sha1s: Vec<String> = by_file.values().cloned().collect();
     let found = modrinth::identify(client, &sha1s).await.unwrap_or_default();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
