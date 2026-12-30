@@ -51,11 +51,11 @@ let settings: Settings = {
   // 地址加 ?lang=en / ?lang=ja 可以预览别的语言
   language: (new URLSearchParams(location.search).get("lang") as Settings["language"] | null) ?? "auto",
 };
-const installed: InstalledVersion[] = [
+const installed: InstalledVersion[] = ([
   { id: "fabric-loader-0.16.9-1.21.1", kind: "release", releaseTime: "2024-08-08T10:00:00+00:00", hasJar: true, loader: "fabric", inheritsFrom: "1.21.1", mcVersion: "1.21.1", playTimeSecs: 45000, lastPlayed: 1792850000, modpack: null, incomplete: false, optifine: null },
   { id: "1.20.1", kind: "release", releaseTime: "2023-06-12T10:00:00+00:00", hasJar: true, loader: null, mcVersion: null, playTimeSecs: 3600, lastPlayed: 1792700000, modpack: null, incomplete: false, optifine: null },
   { id: "1.12.2", kind: "release", releaseTime: "2017-09-18T10:00:00+00:00", hasJar: true, loader: null, mcVersion: null, playTimeSecs: 3600, lastPlayed: 1792700000, modpack: null, incomplete: true, optifine: null },
-];
+] as Omit<InstalledVersion, "playSegments">[]).map(v => ({ ...v, playSegments: [{ id: v.id, secs: v.playTimeSecs }] }));
 const accounts: AccountList = {
   accounts: [
     { id: "a1", kind: "microsoft", name: "神权玩家", uuid: "0a1b2c3d4e5f40718293a4b5c6d7e8f9" },
@@ -110,7 +110,7 @@ const modpackPage = {
 
 const packs = new Map<string, ModpackOrigin & { baseline: boolean }>();
 for (const [id, baseline] of [["Fabulously Optimized", true], ["Fabulously Optimized (Legacy)", false]] as const) {
-  installed.push({ ...installed[0], id, modpack: "Fabulously Optimized", mcVersion: "1.21", inheritsFrom: "1.21" });
+  installed.push({ ...installed[0], id, playSegments: [{ id, secs: installed[0].playTimeSecs }], modpack: "Fabulously Optimized", mcVersion: "1.21", inheritsFrom: "1.21" });
   packs.set(id, { name: "Fabulously Optimized", format: "Modrinth", version: "6.4.1", baseline,
     ...(baseline ? { source: "modrinth", projectId: "1KVo5zza", versionId: "fo0" } as const : {}) });
 }
@@ -226,6 +226,12 @@ function mockDrop(path: string, versionId: string | null): Dropped {
 
 export async function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   await new Promise((r) => setTimeout(r, 200));
+  if (["server_update", "server_remove", "server_move"].includes(cmd)) {
+    const row = mockServers[Number(args!.index ?? args!.from)];
+    if (!row || row.name !== args!.expectedName || row.ip !== args!.expectedIp || (cmd === "server_move" && !mockServers[Number(args!.to)])) {
+      throw JSON.stringify({ i18n: "err.serversChanged" });
+    }
+  }
   const unsupported = () => {
     throw "浏览器预览模式不支持这个操作，请用 npm run tauri dev 启动";
   };
@@ -476,7 +482,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       const version = origin?.versionId === "fo0" ? "6.4.1" : "6.5.0";
       packs.set(id, { format: "Modrinth", name: "Fabulously Optimized", version, baseline: true, ...origin });
       const mc = version === "6.4.1" ? "1.21" : "1.21.1";
-      installed.push({ ...installed[0], id, modpack: "Fabulously Optimized", mcVersion: mc, inheritsFrom: mc, playTimeSecs: 0, lastPlayed: null });
+      installed.push({ ...installed[0], id, modpack: "Fabulously Optimized", mcVersion: mc, inheritsFrom: mc, playTimeSecs: 0, playSegments: [{ id, secs: 0 }], lastPlayed: null });
       return id;
     },
     modpack_updates: () => {
@@ -504,6 +510,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       let backup = `${id} (${pack.version})`;
       for (let n = 2; packs.has(backup); n++) backup = `${id} (${pack.version}) (${n})`;
       installed.push({ ...current, id: backup });
+      current.playSegments = [...current.playSegments, { id: crypto.randomUUID(), secs: 0 }];
       packs.set(backup, pack);
       packs.set(id, { name: pack.name, version: "6.5.0", format: "Modrinth", baseline: true, ...origin });
       current.mcVersion = current.inheritsFrom = "1.21.1";
@@ -554,7 +561,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     copy_version: () => {
       const src = installed.find((v) => v.id === args!.id);
       if (!src) throw "找不到这个版本";
-      installed.push({ ...src, id: String(args!.newName), playTimeSecs: 0, lastPlayed: null });
+      installed.push({ ...src, id: String(args!.newName), playTimeSecs: 0, playSegments: [{ id: String(args!.newName), secs: 0 }], lastPlayed: null });
       return args!.newName;
     },
     rename_version: () => {

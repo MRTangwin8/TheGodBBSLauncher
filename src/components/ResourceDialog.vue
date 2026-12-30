@@ -6,7 +6,7 @@ import { api, inTauri } from "../api";
 import type { InstallPlan, Project, ResourceKind, ResourceVersion } from "../api/types";
 import { useVersionsStore } from "../stores/versions";
 import { formatBytes, formatDate, releaseType } from "../utils";
-import { errKey, errText, t } from "../i18n";
+import { errText, t } from "../i18n";
 
 const props = defineProps<{ project: Project; kind: ResourceKind; versionId: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -66,9 +66,7 @@ async function confirm() {
     if (r.failed.length) job.error = t("progress.filesFailed", { n: r.failed.length, reason: r.failed[0].reason });
     else versions.resourcesRevision++;
   } catch (e) {
-    job.status = "failed";
-    job.cancelling = errKey(e) === "err.cancelled";
-    job.error = errText(e);
+    versions.failJob(job, e);
   }
 }
 </script>

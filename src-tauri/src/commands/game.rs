@@ -74,7 +74,7 @@ struct GameExit {
     version_id: String,
     code: Option<i32>,
     killed: bool,
-    /// 算正常退出：退出码 0，或者退出码不是 0 但日志显示游戏是自己正常关闭的、也没查出问题
+    /// 加载器报错后也可能返回 0，界面不能只看退出码。
     normal: bool,
     analysis: Option<CrashAnalysis>,
 }
@@ -451,8 +451,16 @@ async fn wait_exit(app: AppHandle, ctx: ExitContext, mut child: tokio::process::
         }
         _ => None,
     };
-    let normal = code == Some(0) || (!killed && stopped && analysis.is_none());
+    let normal = normal_exit(code, killed, stopped, analysis.as_ref());
     let _ = app.emit(GAME_EXIT_EVENT, GameExit { run_id: ctx.run_id, version_id: ctx.version_id, code, killed, normal, analysis });
+}
+
+fn normal_exit(code: Option<i32>, killed: bool, stopped: bool, analysis: Option<&CrashAnalysis>) -> bool {
+    if code == Some(0) {
+        killed || !analysis.is_some_and(crash::loading_failed)
+    } else {
+        !killed && stopped && analysis.is_none()
+    }
 }
 
 #[tauri::command]
@@ -512,6 +520,25 @@ pub async fn create_shortcut(state: State<'_, AppState>, version_id: String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_exit_distinguishes_loading_failures_from_noise() {
+        let stopped = crash::stopped_normally("[Render thread/INFO]: Stopping!");
+        assert!(normal_exit(Some(0), false, false, None));
+        assert!(normal_exit(Some(1), false, stopped, None));
+        assert!(!normal_exit(Some(1), false, false, None));
+        assert!(!normal_exit(Some(1), true, stopped, None));
+        assert!(normal_exit(Some(0), true, false, None));
+        let rules = crash::RuleSet::parse(crash::BUILTIN_RULES).unwrap();
+        let mut analysis = crash::analyze_run(&rules, "java.lang.OutOfMemoryError: Java heap space", &[], Some(0));
+        assert!(!analysis.findings.is_empty());
+        assert!(normal_exit(Some(0), false, false, Some(&analysis)));
+        assert!(!normal_exit(Some(1), false, stopped, Some(&analysis)));
+        for id in ["fabric-missing-dependency", "fabric-wrong-dependency-version", "forge-missing-dependency", "mod-init-failed"] {
+            analysis.findings[0].id = id.into();
+            assert!(!normal_exit(Some(0), false, stopped, Some(&analysis)), "{id}");
+        }
+    }
 
     #[test]
     fn log_batches_are_drained_and_capped() {

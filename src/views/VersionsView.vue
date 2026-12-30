@@ -61,8 +61,7 @@ async function copy(id: string) {
     job.status = "done";
     job.resultId = next;
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
   }
   await versions.loadInstalled();
 }

@@ -10,12 +10,20 @@ const aliases = new Map([
   ["vue", import.meta.resolve("vue")],
   ["../api", moduleUrl(`
     export const api = {
+      installVersion: (...args) => globalThis.__gameTestBridge.installVersion(...args),
+      listInstalledVersions: async () => [],
       modHealth: (...args) => globalThis.__gameTestBridge.modHealth(...args),
       launchGame: (...args) => globalThis.__gameTestBridge.launchGame(...args),
       killGame: (...args) => globalThis.__gameTestBridge.killGame(...args),
     };
+    export const onInstallProgress = () => {};
     export const onGameLog = (callback) => { globalThis.__gameTestBridge.log = callback; };
     export const onGameExit = (callback) => { globalThis.__gameTestBridge.exit = callback; };
+  `)],
+  ["../utils", moduleUrl(`export const loaderLabel = {};`)],
+  ["../i18n", moduleUrl(`
+    export const t = (key) => key;
+    export const errKey = e => { try { return JSON.parse(e).i18n; } catch { return ''; } };
   `)],
   ["./versions", moduleUrl(`
     export const useVersionsStore = () => globalThis.__gameTestBridge.versions;
@@ -25,25 +33,29 @@ const aliases = new Map([
   `)],
 ]);
 
-// Exercise the production store with real Pinia and mocked IPC, without a browser or extra test packages.
-const source = await readFile(new URL("../src/stores/game.ts", import.meta.url), "utf8");
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext },
-  transformers: {
-    before: [(context) => (root) => ts.visitNode(root, function visit(node) {
-      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-        const alias = aliases.get(node.moduleSpecifier.text);
-        if (alias) {
-          return context.factory.updateImportDeclaration(
-            node, node.modifiers, node.importClause, context.factory.createStringLiteral(alias), node.attributes,
-          );
+// 用真实 Pinia 运行两个 store，只有 IPC 和界面依赖用替身。
+async function loadStore(name) {
+  const source = await readFile(new URL(`../src/stores/${name}.ts`, import.meta.url), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext },
+    transformers: {
+      before: [(context) => (root) => ts.visitNode(root, function visit(node) {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          const alias = aliases.get(node.moduleSpecifier.text);
+          if (alias) {
+            return context.factory.updateImportDeclaration(
+              node, node.modifiers, node.importClause, context.factory.createStringLiteral(alias), node.attributes,
+            );
+          }
         }
-      }
-      return ts.visitEachChild(node, visit, context);
-    })],
-  },
-});
-const { useGameStore } = await import(moduleUrl(compiled.outputText));
+        return ts.visitEachChild(node, visit, context);
+      })],
+    },
+  });
+  return import(moduleUrl(compiled.outputText));
+}
+const { useGameStore } = await loadStore("game");
+const { useVersionsStore, totalPlayTime } = await loadStore("versions");
 
 function deferred() {
   let resolve;
@@ -76,6 +88,7 @@ function setup() {
   };
   globalThis.__gameTestBridge = bridge;
   setActivePinia(createPinia());
+  bridge.versions.failJob = useVersionsStore().failJob;
   return { store: useGameStore(), bridge, pending, jobs, dismissed, killed };
 }
 
@@ -212,9 +225,48 @@ test("a cancelled launch is not reported as an error", async () => {
   const launching = store.launch("test-version");
   await tick();
   jobs[0].cancelling = true;
-  pending.reject("cancelled");
+  pending.reject(JSON.stringify({ i18n: "err.cancelled" }));
   assert.equal(await launching, false);
   assert.equal(store.error, null);
+});
+
+test("取消后启动仍显示真正的错误", async () => {
+  const { store, pending, jobs } = setup();
+  const launching = store.launch("pack");
+  await tick();
+  jobs[0].cancelling = true;
+  pending.reject("launch failed");
+  assert.equal(await launching, false);
+  assert.equal(store.error, "launch failed");
+  assert.equal(jobs[0].cancelling, false);
+});
+
+test("安装只把后端取消当作取消，保留下载报告路径", async () => {
+  const { bridge } = setup();
+  const versions = useVersionsStore();
+  for (const key of ["err.resource.rollback", "err.install.renameStuck", "err.cancelled", "report"]) {
+    const task = deferred();
+    bridge.installVersion = () => task.promise;
+    const installing = versions.install("pack");
+    const job = versions.jobs.pack;
+    job.cancelling = key !== "err.cancelled";
+    if (key === "report") task.resolve({ failed: [{ reason: "cancelled" }] });
+    else task.reject(JSON.stringify({ i18n: key }));
+    await installing;
+    assert.equal(job.status, "failed");
+    assert.equal(job.cancelling, key === "err.cancelled" || key === "report", key);
+    assert.ok(job.error);
+  }
+});
+
+test("总时长：连续更新、删除中间备份、再玩新旧实例", () => {
+  const version = (...secs) => ({ playTimeSecs: secs.reduce((s, n) => s + n, 0), playSegments: secs.map((n, i) => ({ id: String(i), secs: n })) });
+  const a = version(22), b = version(22, 7), c = version(22, 7, 0);
+  assert.equal(totalPlayTime([a, version(22, 0)]), 22);
+  assert.equal(totalPlayTime([a, b, c]), 29);
+  assert.equal(totalPlayTime([a, c]), 29);
+  assert.equal(totalPlayTime([version(27), c]), 34);
+  assert.equal(totalPlayTime([version(22, 7, 3), version(27)]), 37);
 });
 
 test("does not accept a second concurrent launch", async () => {

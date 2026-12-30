@@ -288,9 +288,7 @@ async function applyUpdates() {
     const key = errKey(e);
     const reason = errText(e);
     if (key === "err.cancelled") return;
-    job.status = "failed";
-    job.cancelling = false;
-    job.error = reason;
+    versions.failJob(job, e);
     const specific = ["err.resource.rollback", "err.resource.swap", "err.resource.running"].includes(key);
     message.value = { ok: false, text: specific ? reason : t("instance.updateFailed", { reason }) };
   } finally {

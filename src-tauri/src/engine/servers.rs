@@ -326,15 +326,21 @@ fn is_base64(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_ICON && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
+fn identity(s: &Tag) -> (&str, &str) {
+    (s.str("name").unwrap_or_default(), s.str("ip").unwrap_or_default())
+}
+
 pub fn list(path: &Path) -> Result<Vec<SavedServer>> {
     let mut root = load_root(path)?;
     Ok(servers_mut(&mut root)?
         .iter()
-        .map(|s| SavedServer {
-            name: s.str("name").unwrap_or("").to_string(),
-            ip: s.str("ip").unwrap_or("").to_string(),
-            icon: s.str("icon").filter(|i| is_base64(i)).map(str::to_string),
-            hidden: matches!(s.get("hidden"), Some(Tag::Byte(b)) if *b != 0),
+        .map(|s| {
+            let (name, ip) = identity(s);
+            SavedServer {
+                name: name.into(), ip: ip.into(),
+                icon: s.str("icon").filter(|i| is_base64(i)).map(str::to_string),
+                hidden: matches!(s.get("hidden"), Some(Tag::Byte(b)) if *b != 0),
+            }
         })
         .collect())
 }
@@ -364,9 +370,13 @@ fn check_name(name: &str) -> Result<String> {
     Ok(if name.is_empty() { "Minecraft 服务器".into() } else { name.to_string() })
 }
 
-fn index_ok(list: &[Tag], index: usize) -> Result<()> {
-    if index >= list.len() {
-        return Err(Error::Other("服务器列表已经变了（可能刚在游戏里改过），刷新一下再试".into()));
+fn changed() -> Error {
+    Error::coded("serversChanged", &[], "服务器列表已经变了（可能刚在游戏里改过），刷新一下再试")
+}
+
+fn check_row(list: &[Tag], index: usize, expected: (&str, &str)) -> Result<()> {
+    if list.get(index).map(identity) != Some(expected) {
+        return Err(changed());
     }
     Ok(())
 }
@@ -380,10 +390,10 @@ pub fn add(path: &Path, name: &str, ip: &str) -> Result<()> {
     })
 }
 
-pub fn update(path: &Path, index: usize, name: &str, ip: &str) -> Result<()> {
+pub fn update(path: &Path, index: usize, name: &str, ip: &str, expected: (&str, &str)) -> Result<()> {
     let name = check_name(name)?;
     modify(path, |list| {
-        index_ok(list, index)?;
+        check_row(list, index, expected)?;
         let s = &mut list[index];
         if s.str("ip") != Some(ip) {
             // 地址换了，旧图标就不是这台服务器的了
@@ -397,19 +407,19 @@ pub fn update(path: &Path, index: usize, name: &str, ip: &str) -> Result<()> {
     })
 }
 
-pub fn remove(path: &Path, index: usize) -> Result<()> {
+pub fn remove(path: &Path, index: usize, expected: (&str, &str)) -> Result<()> {
     modify(path, |list| {
-        index_ok(list, index)?;
+        check_row(list, index, expected)?;
         list.remove(index);
         Ok(())
     })
 }
 
 /// 把 from 移到 to（上移 / 下移）
-pub fn reorder(path: &Path, from: usize, to: usize) -> Result<()> {
+pub fn reorder(path: &Path, from: usize, to: usize, expected: (&str, &str)) -> Result<()> {
     modify(path, |list| {
-        index_ok(list, from)?;
-        index_ok(list, to)?;
+        check_row(list, from, expected)?;
+        if to >= list.len() { return Err(changed()); }
         let s = list.remove(from);
         list.insert(to, s);
         Ok(())
@@ -650,7 +660,7 @@ mod tests {
         assert_eq!(list(&path).unwrap()[0], SavedServer { name: "老服务器".into(), ip: "mc.example.com".into(), icon: Some("iVBORw0KGgo=".into()), hidden: false });
 
         add(&path, " 新服 🎮 ", "play.example.net:25570").unwrap();
-        update(&path, 0, "改名了", "mc.example.com").unwrap();
+        update(&path, 0, "改名了", "mc.example.com", ("老服务器", "mc.example.com")).unwrap();
         let servers = list(&path).unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!((servers[0].name.as_str(), servers[0].icon.is_some()), ("改名了", true), "只改名字时图标保留");
@@ -663,14 +673,34 @@ mod tests {
         assert_eq!(first.get("acceptTextures"), Some(&Tag::Byte(1)), "不认识的字段原样保留");
         assert!(dir.path().join("servers.dat_old").is_file(), "写之前备份旧文件");
 
-        update(&path, 0, "改名了", "other.example.com").unwrap();
+        update(&path, 0, "改名了", "other.example.com", ("改名了", "mc.example.com")).unwrap();
         assert!(list(&path).unwrap()[0].icon.is_none(), "换地址后旧图标作废");
-        reorder(&path, 1, 0).unwrap();
+        let expected = ("新服 🎮", "play.example.net:25570");
+        reorder(&path, 1, 0, expected).unwrap();
         assert_eq!(list(&path).unwrap()[0].name, "新服 🎮");
-        remove(&path, 0).unwrap();
+        remove(&path, 0, expected).unwrap();
         assert_eq!(list(&path).unwrap().len(), 1);
-        assert!(remove(&path, 5).is_err());
+        assert!(remove(&path, 5, expected).is_err());
         assert!(add(&path, "坏\u{7}名字", "a.com").is_err());
+    }
+
+    #[test]
+    fn stale_server_rows_never_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.dat");
+        add(&path, "A", "one").unwrap();
+        add(&path, "B", "two").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for result in [
+            update(&path, 0, "new", "new", ("A", "two")),
+            remove(&path, 0, ("B", "one")),
+            reorder(&path, 1, 0, ("A", "one")),
+            reorder(&path, 0, 2, ("A", "one")),
+            remove(&path, 2, ("", "")),
+        ] {
+            assert!(matches!(result, Err(Error::Coded { key: "serversChanged", .. })), "{result:?}");
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]

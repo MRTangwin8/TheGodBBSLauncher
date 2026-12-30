@@ -315,6 +315,9 @@ const en: typeof zhCN = {
   },
   log: {
     crashNotice: "“{id}” exited unexpectedly",
+    loadNotice: "“{id}” failed to load",
+    loadFailed: "The game failed to load. See the analysis below.",
+    closedTitle: "The game closed normally, but the log shows these issues",
     viewReason: "See why",
     killed: "Stopped manually",
     exitOk: "Game exited normally",
@@ -1110,6 +1113,7 @@ const en: typeof zhCN = {
     maintaining: "The launcher is working on world backups, editing the server list or replacing resources. Wait for it to finish before launching the game.",
     worldBusy: "The game is starting or running. Quit the game before managing world backups.",
     serversBusy: "The game is starting or running. Quit it before editing the server list so your changes are saved.",
+    serversChanged: "The server list has changed, possibly in the game. Refresh it and try again.",
     resource: {
       precheck: "Could not download a dependency for verification. Please try again.",
       pending: "Some modpack files are still missing. Resume installation first.",
@@ -1201,6 +1205,7 @@ const en: typeof zhCN = {
       vanillaFailed: "{n} file(s) of vanilla {mc} failed to download: {reason}",
       download: "Couldn't download {path}: {reason}",
       nameTaken: "A version named “{name}” already exists. Pick another name",
+      folderOccupied: "The folder “{name}” already contains other files, possibly saved worlds. Pick another name or move the folder yourself.",
     },
     loader: {
       unsupported: "{loader} doesn't support Minecraft {mc}",

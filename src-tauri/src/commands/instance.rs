@@ -167,34 +167,34 @@ pub async fn server_add(state: State<'_, AppState>, version_id: String, name: St
 }
 
 #[tauri::command]
-pub async fn server_update(state: State<'_, AppState>, version_id: String, index: usize, name: String, address: String) -> Result<Vec<SavedServer>> {
+pub async fn server_update(state: State<'_, AppState>, version_id: String, index: usize, name: String, address: String, expected_name: String, expected_ip: String) -> Result<Vec<SavedServer>> {
     let ip = checked_address(&address)?;
     let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
         let _guard = guard;
-        servers::update(&file, index, &name, &ip)?;
+        servers::update(&file, index, &name, &ip, (&expected_name, &expected_ip))?;
         servers::list(&file)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn server_remove(state: State<'_, AppState>, version_id: String, index: usize) -> Result<Vec<SavedServer>> {
+pub async fn server_remove(state: State<'_, AppState>, version_id: String, index: usize, expected_name: String, expected_ip: String) -> Result<Vec<SavedServer>> {
     let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
         let _guard = guard;
-        servers::remove(&file, index)?;
+        servers::remove(&file, index, (&expected_name, &expected_ip))?;
         servers::list(&file)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn server_move(state: State<'_, AppState>, version_id: String, from: usize, to: usize) -> Result<Vec<SavedServer>> {
+pub async fn server_move(state: State<'_, AppState>, version_id: String, from: usize, to: usize, expected_name: String, expected_ip: String) -> Result<Vec<SavedServer>> {
     let (file, guard) = editable(&state, &version_id).await?;
     blocking(move || {
         let _guard = guard;
-        servers::reorder(&file, from, to)?;
+        servers::reorder(&file, from, to, (&expected_name, &expected_ip))?;
         servers::list(&file)
     })
     .await

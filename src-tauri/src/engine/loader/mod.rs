@@ -76,12 +76,26 @@ pub async fn install(ctx: &LoaderContext<'_>, kind: LoaderKind, mc: &str, loader
 }
 
 /// 独占新建 versions/<name>/，已经存在就报重名。
-/// 例外：装到一半启动器被关掉留下的文件夹（有「没装完」标记、还没有版本 json，所以从没启动过）直接清掉重来
+/// 有未完成标记也可能混有玩家存档，只清理能认出的安装残留。
 fn create_version_dir(game: &GameDir, name: &str) -> Result<PathBuf> {
     let dir = game.versions().join(name);
     std::fs::create_dir_all(game.versions())?;
     if crate::engine::install::is_marked_incomplete(game, name) && !game.version_json(name).exists() {
-        std::fs::remove_dir_all(&dir)?;
+        let allowed = [".installing".to_string(), format!("{name}.jar"), format!("{name}.jar.part"), format!("{name}.json.part")];
+        let occupied = || Error::coded("install.folderOccupied", &[("name", &name)],
+            format!("已经有名为「{name}」的文件夹，里面有其他文件（可能是存档），请换个名字，或自己把它移走"));
+        crate::engine::safepath::no_links(&game.versions(), &dir).map_err(|_| occupied())?;
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() || !allowed.iter().any(|s| entry.file_name() == s.as_str()) {
+                return Err(occupied());
+            }
+            files.push(entry.path());
+        }
+        // 检查后才出现的文件也不能递归删掉。
+        for file in files { std::fs::remove_file(file)?; }
+        std::fs::remove_dir(&dir)?;
     }
     std::fs::create_dir(&dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => Error::coded("install.nameTaken", &[("name", &name)], format!("已经有名为「{name}」的版本了，换个名字吧")),
@@ -205,12 +219,29 @@ mod tests {
 
         let new = create_version_dir(&game, "Pack").unwrap();
         assert!(crate::engine::install::is_marked_incomplete(&game, "Pack"));
-        std::fs::write(new.join("left.jar"), "x").unwrap();
+        for file in ["Pack.jar", "Pack.jar.part", "Pack.json.part"] {
+            std::fs::write(new.join(file), "x").unwrap();
+        }
         create_version_dir(&game, "Pack").expect("上次装到一半留下的可以重来");
-        assert!(!new.join("left.jar").exists());
+        assert_eq!(std::fs::read_dir(&new).unwrap().count(), 1);
         write_version_json(&game, "Pack", r#"{"id": "fabric-loader-x", "inheritsFrom": "1.21.1"}"#).unwrap();
         assert!(create_version_dir(&game, "Pack").is_err(), "有版本 json 的不能清");
         assert!(std::fs::read_to_string(game.version_json("Pack")).unwrap().contains("\"Pack\""));
+    }
+
+    #[test]
+    fn incomplete_folder_keeps_player_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = GameDir::new(dir.path());
+        for (name, extra) in [("Pack", "saves/World"), ("Old", "Old.jar"), ("Other", "left.jar")] {
+            let folder = create_version_dir(&game, name).unwrap();
+            let path = folder.join(extra);
+            if name == "Other" { std::fs::write(&path, "mine").unwrap(); } else { std::fs::create_dir_all(&path).unwrap(); }
+            std::fs::write(folder.join(format!("{name}.jar.part")), "partial").unwrap();
+            assert!(matches!(create_version_dir(&game, name), Err(Error::Coded { key: "install.folderOccupied", .. })));
+            assert!(path.exists());
+            assert!(folder.join(format!("{name}.jar.part")).exists());
+        }
     }
 
     #[test]

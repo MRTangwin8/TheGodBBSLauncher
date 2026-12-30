@@ -159,9 +159,8 @@ export const useGameStore = defineStore("game", () => {
       return true;
     } catch (e) {
       // 用户自己取消的不算启动失败，不用红字报错
+      versions.failJob(job, e);
       if (!job.cancelling) error.value = String(e);
-      job.status = "failed";
-      job.error = String(e);
       return false;
     } finally {
       launching.value = null;

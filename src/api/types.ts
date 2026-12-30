@@ -25,6 +25,7 @@ export interface InstalledVersion {
   loader: LoaderKind | null;
   mcVersion: string | null;
   playTimeSecs: number;
+  playSegments: { id: string; secs: number }[];
   lastPlayed: number | null;
   modpack: string | null;
   /** 上次安装 / 补全没有完成（取消、断网等），补全文件或直接启动会接着下 */
@@ -308,7 +309,7 @@ export interface GameExit {
   versionId: string;
   code: number | null;
   killed: boolean;
-  /** 算正常退出：退出码 0，或退出码不是 0 但日志显示游戏是自己正常关闭的 */
+  /** 后端结合加载失败和正常关闭记录判断，不能只看退出码 */
   normal: boolean;
   analysis: CrashAnalysis | null;
 }
@@ -643,6 +644,8 @@ export interface SavedServer {
   icon: string | null;
   hidden: boolean;
 }
+
+export type ServerRow = Pick<SavedServer, "name" | "ip">;
 
 /** 服务器状态查询结果；文字内容来自对方服务器，只当纯文本显示 */
 export interface ServerStatus {

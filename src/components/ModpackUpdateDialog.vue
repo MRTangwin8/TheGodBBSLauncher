@@ -122,10 +122,8 @@ async function start() {
     store.revision.set(id, (store.revision.get(id) ?? 0) + 1);
     if (link) await notice(t("packUpdate.linked"));
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
     if (errKey(e) === "err.install.renameStuck") {
-      job.cancelling = false;
       await versions.loadInstalled().catch(error => notice(errText(error)));
     }
   }

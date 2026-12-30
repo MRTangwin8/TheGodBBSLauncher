@@ -44,7 +44,7 @@ src-tauri/src/
     install/          原版安装、已安装版本列表（InstalledVersion）
     instance.rs       每个版本的实例配置（专用 Java / 内存 / 参数、游玩时长、整合包来源）
     saves.rs          存档列表、备份成 zip、从备份恢复（解压前校验路径）
-    servers.rs        servers.dat（NBT，只改 name / ip，其余字段原样保留）、服务器状态查询（Server List Ping + SRV）
+    servers.rs        servers.dat（NBT，编辑、删除、移动前按行号核对界面读到的 name / ip，不符就拒写并刷新；其他字段保留）、服务器状态查询（Server List Ping + SRV）
     screenshots.rs    截图列表；图片经 screenshot_data 命令读成字节给界面，不开放本地文件协议
     java/             扫描本机 Java、下载 Mojang runtime；官方缺的平台从 Azul Zulu 下载（zulu.rs，只认 cdn.azul.com + SHA256）
     launch/           拼启动参数、natives、log4j 日志解析
@@ -136,7 +136,7 @@ src/
 
 ### 版本文件夹与数据安全
 - **存档就在版本文件夹里**，任何会删、覆盖、改名版本文件夹的代码都要先想到存档：
-  - 装加载器、导入整合包只往**自己刚新建的** `versions/<名字>` 里写（`create_version_dir`，已存在就报错），失败时也只删这个目录；`version.json` 最后才写。不要用安装器自带的 id 当临时目录，那里可能是用户的旧版本。
+  - 装加载器、导入整合包只往**自己刚新建的** `versions/<名字>` 里写，失败时也只删这个目录；`version.json` 最后才写。`create_version_dir` 只清理带 `.installing`、没有版本 JSON 且仅含已知安装残留普通文件的目录。不要用安装器自带的 id 当临时目录，那里可能是用户的旧版本。
   - `delete_version(id, permanent)` 默认进系统回收站；进不了回收站时报 `install.trash`，由界面再确认一次才彻底删除。还有版本 `inheritsFrom` 它时拒绝删除。
   - 改名、复制、删除持有 `ensure_unused` 返回的守卫，目标名也要占用。新名字不能与内部 JSON 重名，旧名字允许改走；安装原版先检查同名 JSON 和整合包配置，不能覆盖其他实例。改名后「上次启动的版本」和快捷按钮跟着改。
   - `IMPORTS` 区分构建中的新名字（`Building`）与更新、关联的旧名字（`Reserved`）；两者都禁止补全、保存设置和改动名字，只有旧名字可启动和写玩家文件，读取不限。名字按 `fold` 比较。启动准备和补全在 `installing` 下原子互斥。导入、更新立即写隔离配置，清理和交换前核对创建标记。
@@ -147,6 +147,7 @@ src/
   - 备齐后安装到新目录，独占旧目录再复制。`saves` 按整个世界替换新模板，和 `options.txt`、`servers.dat` 一样不做作者哈希去重。路径比较用 `fold`，落盘保留拼写；仅按新旧加载器可见的 `mods` 直接子文件匹配禁用状态和主 ID，不用别名。只有新环境才报错时才自动禁用玩家模组。
   - 导出每层过滤内部文件，候选排除共享目录里的版本、依赖和资源库。更新报告排队展示，预览和报告显示包内提示；刷新实例表单用 `mergeForm`。
   - 交换名字用 `rename_version_then` 保留原始 JSON 直到第二次改名成功；失败只清本次新建目录，成功后不再响应取消，不修改上次启动项或快捷按钮。
+  - 更新把旧实例的时长段继承到 `playHistory`，新实例另起 `playId`，只在交换成功后给备份补 ID。单实例仍用 `playTimeSecs`，总时长按 `playSegments` 同 ID 取最大值再求和；复制版本清空时长和分段。
 - **真实 MC 版本**：改过名、复制出来的原版从名字看不出版本，用 `base_minecraft_version`（先读 `godbbsMcVersion` 字段，再读 jar 里的 `version.json`），不要自己从 id 猜。
 - **配置类 JSON** 一律用 `engine/fsutil.rs`：`write_atomic` 先写同目录短临时名 `.<UUID>.tmp` 再改名；`read_json` 读不懂时把原文件另存成 `.broken`，不会悄悄用默认值盖掉。
 - **关闭窗口**：有任务在跑时后端拦下关闭、发 `close-requested`，界面问过用户后调 `close_answer`。应用内更新在下载完、安装前还会再查一次有没有任务或游戏在跑。
@@ -161,11 +162,11 @@ src/
 - 用事件推送：`install-progress`、`game-log`、`game-exit`。前端用 `api/index.ts` 导出的 `onInstallProgress` / `onGameLog` / `onGameExit` 订阅；新事件照此加一个导出。
 - 下载任务带 `jobId`，进度显示在 `ProgressFloat`。
 - **游戏日志按批推送**：`game-log` 的内容是 `{ runId, lines }`，后端每 100 毫秒把攒下的行一起发（一批最多 5000 行）。不要改回一行一个事件：游戏崩溃时一秒能刷上万行，界面会被事件淹没卡死。界面每行用固定编号（`run.dropped + 下标`）当 key，滚动时只增删首尾节点。
-- **游戏退出是否正常**由后端判断（`GameExit.normal`）：退出码 0，或者退出码不是 0 但日志结尾有 `Stopping!`、没有崩溃报告、也没查出明确的错误（不少模组会让正常关闭的游戏带着非 0 的退出码）。界面不要再只看退出码。
+- **游戏退出是否正常**由后端判断（`GameExit.normal`）：非手动结束时，退出码 0 只在命中 `fabric-missing-dependency`、`fabric-wrong-dependency-version`、`forge-missing-dependency`、`mod-init-failed` 之一时判为加载失败。非 0 但日志结尾有 `Stopping!`、没有崩溃报告且没有分析结论，仍算正常关闭。
 - **取消**：长任务命令里写 `let job = state.cancellable(&job_id); job.run(…).await`，界面的「取消」调 `cancel_job`。
   - 取消标志是 task-local（`engine/cancel.rs`）：`Downloader::download_all` 自动停下（`.part` 留着续传），其他长步骤里调 `cancel::check()?`；`spawn_blocking` 里拿不到，先 `cancel::current()` 取出来传进去。
   - `JobGuard::run` 只把**失败**换成「已取消」，已经成功的结果原样返回（比如游戏刚好启动了）。换入、回滚错误和 `install.renameStuck` 必须保留；改名卡住时界面显示恢复位置并刷新版本列表。
-  - 前端 `startJob(id, cancellable)`：后端没登记取消的任务（如导出整合包）传 `false`，不显示按钮。
+  - 前端 `startJob(id, cancellable)`：后端没登记取消的任务（如导出整合包）传 `false`，不显示按钮。捕获任务失败统一走 `versions.failJob(job, e)`，只有 `err.cancelled` 算取消；返回 `report.failed` 的路径保留原取消状态。
 - **外部来源的路径**（整合包条目、版本 json 里的库路径和 inheritsFrom、资源平台给的文件名）一律过 `engine/safepath.rs`：`rel` / `join` 不合格就拒绝，必须拼出路径的地方用 `join_lossy`；往新建目录里写之前用 `no_links` 确认路径上没有符号链接 / junction。
 
 ### Settings 加字段（四处都要改）

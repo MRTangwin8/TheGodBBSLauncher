@@ -23,7 +23,7 @@ watch(
 
 <template>
   <div v-if="run" class="crash-notice box" role="alert">
-    <span>💥 {{ $t("log.crashNotice", { id: run.versionId }) }}</span>
+    <span>💥 {{ $t(run.code === 0 ? "log.loadNotice" : "log.crashNotice", { id: run.versionId }) }}</span>
     <button class="btn small primary" @click="router.push('/log')">{{ $t("log.viewReason") }}</button>
     <a class="close" :title="$t('common.close')" @click="game.crashed = null">×</a>
   </div>

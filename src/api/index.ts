@@ -19,6 +19,7 @@ import type {
   World,
   WorldBackup,
   SavedServer,
+  ServerRow,
   ServerStatus,
   Screenshot,
   MigrateProgress,
@@ -188,10 +189,12 @@ export const api = {
   worldBackupDelete: (versionId: string, file: string) => call<void>("world_backup_delete", { versionId, file }),
   serverList: (versionId: string) => call<SavedServer[]>("server_list", { versionId }),
   serverAdd: (versionId: string, name: string, address: string) => call<SavedServer[]>("server_add", { versionId, name, address }),
-  serverUpdate: (versionId: string, index: number, name: string, address: string) =>
-    call<SavedServer[]>("server_update", { versionId, index, name, address }),
-  serverRemove: (versionId: string, index: number) => call<SavedServer[]>("server_remove", { versionId, index }),
-  serverMove: (versionId: string, from: number, to: number) => call<SavedServer[]>("server_move", { versionId, from, to }),
+  serverUpdate: (versionId: string, index: number, name: string, address: string, row: ServerRow) =>
+    call<SavedServer[]>("server_update", { versionId, index, name, address, expectedName: row.name, expectedIp: row.ip }),
+  serverRemove: (versionId: string, index: number, row: ServerRow) =>
+    call<SavedServer[]>("server_remove", { versionId, index, expectedName: row.name, expectedIp: row.ip }),
+  serverMove: (versionId: string, from: number, to: number, row: ServerRow) =>
+    call<SavedServer[]>("server_move", { versionId, from, to, expectedName: row.name, expectedIp: row.ip }),
   serverPing: (address: string) => call<ServerStatus>("server_ping", { address }),
   screenshotList: (versionId: string) => call<Screenshot[]>("screenshot_list", { versionId }),
   /** 图片原始字节 */

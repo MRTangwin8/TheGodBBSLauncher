@@ -99,10 +99,7 @@ async function install() {
   } catch (e) {
     error.value = errText(e);
     const job = versions.jobs[jobId.value];
-    if (job) {
-      job.status = "failed";
-      job.error = error.value;
-    }
+    if (job) versions.failJob(job, e);
   } finally {
     jobId.value = "";
     busy.value = false;

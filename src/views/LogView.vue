@@ -100,6 +100,7 @@ const exitText = computed(() => {
   if (!r || r.status === "running") return "";
   if (r.killed) return t("log.killed");
   if (r.normal) return r.code === 0 ? t("log.exitOk") : t("log.exitOkCode", { code: r.code ?? t("log.unknown") });
+  if (r.code === 0) return t("log.loadFailed");
   return t("log.exitBad", { code: r.code ?? t("log.unknown") });
 });
 </script>
@@ -154,7 +155,7 @@ const exitText = computed(() => {
       </div>
       <div v-else-if="shareError" class="share-row error-text">{{ shareError }}</div>
       <div v-if="run.offline" class="share-row">{{ $t("common.modTip") }}{{ $t("launch.offline") }}</div>
-      <CrashPanel v-if="run.analysis" :analysis="run.analysis" :title="$t('log.crashTitle')" />
+      <CrashPanel v-if="run.analysis" :analysis="run.analysis" :title="$t(run.normal ? 'log.closedTitle' : run.code === 0 ? 'crash.title' : 'log.crashTitle')" />
       <div ref="box" class="log" @scroll="onScroll">
         <div v-for="l in lines" :key="l.n" :class="levelClass(l.text)">{{ l.text }}</div>
       </div>

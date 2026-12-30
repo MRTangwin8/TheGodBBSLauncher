@@ -19,36 +19,47 @@ const shown = computed(() => {
   return (items.value ?? []).filter((m) => !q || m.filename.toLowerCase().includes(q) || m.title?.toLowerCase().includes(q));
 });
 
+let request = 0;
 async function load() {
+  const seq = ++request;
   busy.value = true;
   try {
-    items.value = await api.localResources(props.versionId, props.kind);
+    const list = await api.localResources(props.versionId, props.kind);
+    if (seq === request) items.value = list;
   } catch (e) {
+    if (seq !== request) return;
     items.value = [];
     emit("message", false, errText(e));
   } finally {
-    busy.value = false;
+    if (seq === request) busy.value = false;
   }
 }
 // 资源包和光影共用这个组件，切换标签时要重新读
 watch(() => [props.versionId, props.kind], () => { items.value = null; filter.value = ""; load(); }, { immediate: true });
 
 async function toggle(m: LocalResource) {
+  const seq = request;
   try {
-    m.filename = await api.localResourceToggle(props.versionId, props.kind, m.filename, !m.enabled);
+    const filename = await api.localResourceToggle(props.versionId, props.kind, m.filename, !m.enabled);
+    if (seq !== request) return;
+    m.filename = filename;
     m.enabled = !m.enabled;
   } catch (e) {
-    emit("message", false, errText(e));
+    if (seq === request) emit("message", false, errText(e));
   }
 }
 
 async function remove(m: LocalResource) {
+  const seq = request;
+  const { versionId, kind } = props;
   if (!(await ask(t("instance.confirmDeleteMod", { name: m.title ?? m.filename })))) return;
+  if (seq !== request) return;
   try {
-    await api.localResourceDelete(props.versionId, props.kind, m.filename);
+    await api.localResourceDelete(versionId, kind, m.filename);
+    if (seq !== request) return;
     items.value = (items.value ?? []).filter((x) => x !== m);
   } catch (e) {
-    emit("message", false, errText(e));
+    if (seq === request) emit("message", false, errText(e));
   }
 }
 </script>

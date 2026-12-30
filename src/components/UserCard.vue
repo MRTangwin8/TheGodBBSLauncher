@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { useVersionsStore } from "../stores/versions";
+import { totalPlayTime, useVersionsStore } from "../stores/versions";
 import { kindLabel, useAccountsStore } from "../stores/accounts";
 import AccountAvatar from "./AccountAvatar.vue";
 import { formatDuration } from "../utils";
 
 const versions = useVersionsStore();
 const accounts = useAccountsStore();
-const totalPlay = computed(() => versions.installed.reduce((s, v) => s + v.playTimeSecs, 0));
+const totalPlay = computed(() => totalPlayTime(versions.installed));
 // 积分：每小时 10 分 + 每个版本 5 分（和首页一致）
 const points = computed(() => Math.floor(totalPlay.value / 360) + versions.installed.length * 5);
 const acc = computed(() => accounts.selected);

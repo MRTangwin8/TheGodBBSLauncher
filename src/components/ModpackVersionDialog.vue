@@ -44,8 +44,7 @@ async function download(v: ResourceVersion) {
     modpack.downloaded = { path, origin: { source: v.source, projectId: v.projectId, versionId: v.id } };
     modpack.importPath = path;
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
   }
 }
 </script>

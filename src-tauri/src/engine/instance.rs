@@ -11,6 +11,12 @@ use crate::engine::Result;
 
 pub const FILE_NAME: &str = "godbbs.json";
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaySegment {
+    pub id: String,
+    pub secs: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InstanceConfig {
@@ -30,6 +36,8 @@ pub struct InstanceConfig {
     pub modpack: Option<ModpackOrigin>,
     /// 累计游戏时长（秒）
     pub play_time_secs: u64,
+    pub play_id: String,
+    pub play_history: Vec<PlaySegment>,
     /// 上次启动时间（unix 秒）
     pub last_played: Option<u64>,
 }
@@ -88,6 +96,14 @@ pub struct InstanceSettings {
 pub const MEMORY_RANGE: std::ops::RangeInclusive<u32> = 512..=262_144;
 
 impl InstanceConfig {
+    pub fn play_segments(&self, fallback: &str) -> Vec<PlaySegment> {
+        let mut segments = self.play_history.clone();
+        let inherited = segments.iter().map(|s| s.secs).sum();
+        let id = if self.play_id.is_empty() { fallback } else { &self.play_id };
+        segments.push(PlaySegment { id: id.into(), secs: self.play_time_secs.saturating_sub(inherited) });
+        segments
+    }
+
     pub fn settings(&self) -> InstanceSettings {
         InstanceSettings {
             isolated: self.isolated,

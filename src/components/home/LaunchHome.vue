@@ -4,6 +4,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { inTauri } from "../../api";
 import { kindLabel as accountKind } from "../../stores/accounts";
 import { useSettingsStore } from "../../stores/settings";
+import { totalPlayTime } from "../../stores/versions";
 import { useLauncher } from "../../composables/useLauncher";
 import { formatDuration, loaderLabel, timeAgo } from "../../utils";
 import PixelIcon from "../PixelIcon.vue";
@@ -18,7 +19,7 @@ const settings = useSettingsStore();
 const { launchLabel, launchClass, launchStyle } = useButtons();
 
 const recent = computed(() => byRecent.value.filter((v) => v.lastPlayed).slice(0, 5));
-const totalPlay = computed(() => versions.installed.reduce((s, v) => s + v.playTimeSecs, 0));
+const totalPlay = computed(() => totalPlayTime(versions.installed));
 // 积分：每小时 10 分 + 每个版本 5 分，纯属娱乐
 const points = computed(() => Math.floor(totalPlay.value / 360) + versions.installed.length * 5);
 

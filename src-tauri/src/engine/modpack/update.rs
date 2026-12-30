@@ -529,9 +529,22 @@ impl NewInstance {
             backup: unique(&self.game, &self.id, label)?, warnings: pack.warnings.clone(), ..Default::default()
         };
         safepath::no_links(&self.game.versions(), &self.game.versions().join(&self.temp).join(instance::FILE_NAME))?;
-        instance::save(&self.game, &self.temp, &merge(cfg, &old, &pack, origin))?;
+        let mut next = merge(cfg, &old, &pack, origin);
+        let backup_id = next.play_id.is_empty().then(|| uuid::Uuid::new_v4().to_string());
+        next.play_history = next.play_segments(backup_id.as_deref().unwrap_or_default());
+        next.play_id = uuid::Uuid::new_v4().to_string();
+        instance::save(&self.game, &self.temp, &next)?;
         self.carry(&old, &new, &before, &after, &mut report, available)?;
         self.swap(&report.backup)?;
+        // 交换前不能改原配置，交换后也只补这一项，保留未知字段。
+        if let Some(id) = backup_id {
+            let path = self.game.versions().join(&report.backup).join(instance::FILE_NAME);
+            let _ = fsutil::read_json_strict::<serde_json::Value>(&path).and_then(|mut value| {
+                value["playId"] = id.into();
+                fsutil::write_atomic(&path, serde_json::to_string_pretty(&value)?)?;
+                Ok(())
+            });
+        }
         Ok(report)
     }
 
@@ -1280,6 +1293,58 @@ mod tests {
         assert_eq!(fs::read(old.join("config/a")).unwrap(), b"edited");
     }
 
+    #[tokio::test]
+    async fn updates_preserve_play_segments_across_backups() {
+        let (root, mut work, old, new) = setup();
+        let game = GameDir::new(root.path());
+        let read = |dir: &Path| fsutil::read_json_strict::<serde_json::Value>(&dir.join(instance::FILE_NAME)).unwrap();
+        let mut original = read(&old);
+        Baseline::default().save(&old).unwrap();
+        Baseline::default().save(&new).unwrap();
+        let finish = |w: &mut NewInstance| w.finish(pack(root.path()).info, ModpackOrigin { version: "2".into(), ..Default::default() }, Baseline::default(), env(), env()).unwrap();
+        let first = finish(&mut work);
+        let backup = read(&game.versions().join(&first.backup));
+        let a = &backup["playId"];
+        assert!(uuid::Uuid::parse_str(a.as_str().unwrap_or_default()).is_ok(), "{backup}");
+        original["playId"] = a.clone();
+        assert_eq!(backup, original);
+        let current = read(&old);
+        let b = &current["playId"];
+        assert_ne!(a, b);
+        assert_eq!(current["playHistory"], serde_json::json!([{"id":a,"secs":22}]));
+        instance::record_session(&game, &first.backup, 100, 5).unwrap();
+        instance::record_session(&game, "Pack", 200, 7).unwrap();
+        put(&new, "Next.json", r#"{"id":"Next","inheritsFrom":"1.21"}"#);
+        Baseline::default().save(&new).unwrap();
+        let mut next = NewInstance::new(GameDir::new(root.path()), "Pack".into(), "Next".into(), CancelToken::default(), Arc::new(|_| {})).unwrap();
+        let second = finish(&mut next);
+        assert_eq!(read(&game.versions().join(&second.backup))["playId"], *b);
+        fs::remove_dir_all(game.versions().join(second.backup)).unwrap();
+        instance::record_session(&game, "Pack", 300, 3).unwrap();
+        let c = &read(&old)["playId"];
+        assert!(c != a && c != b);
+        let installed = serde_json::to_value(install::list_installed(&game).await.unwrap()).unwrap();
+        let versions = installed.as_array().unwrap();
+        let latest = versions.iter().find(|v| v["id"] == "Pack").unwrap();
+        assert_eq!(latest["playTimeSecs"], 32);
+        assert_eq!(latest["playSegments"], serde_json::json!([{"id":a,"secs":22},{"id":b,"secs":7},{"id":c,"secs":3}]));
+        let oldest = versions.iter().find(|v| v["id"] == first.backup).unwrap();
+        assert_eq!(oldest["playSegments"], serde_json::json!([{"id":a,"secs":27}]));
+    }
+
+    #[test]
+    fn unsuccessful_finish_keeps_original_config_bytes() {
+        for cancel in [true, false] {
+            let (root, mut work, old, new) = setup();
+            Baseline::default().save(&old).unwrap();
+            let path = old.join(instance::FILE_NAME);
+            let before = fs::read(&path).unwrap();
+            if cancel { work.token.cancel(); } else { put(&new, "Next.json", "{invalid"); }
+            assert!(work.finish(pack(root.path()).info, ModpackOrigin::default(), Baseline::default(), env(), env()).is_err());
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+    }
+
     #[test]
     fn successful_swap_keeps_old_instance_and_player_settings() {
         let (root, mut work, old, new) = setup();
@@ -1305,7 +1370,9 @@ mod tests {
         assert!(!fs::read_dir(&old).unwrap().flatten().any(|e| e.file_type().unwrap().is_dir() && e.file_name().to_string_lossy().starts_with(".modpack-")));
         assert_eq!(r.backup, "Pack (1) (2)");
         assert_eq!(r.warnings, ["OptiFine"]);
-        assert_eq!(config(&work.game, &r.backup).unwrap(), cfg);
+        let backup = config(&work.game, &r.backup).unwrap();
+        cfg.play_id.clone_from(&backup.play_id);
+        assert_eq!(backup, cfg);
         assert_eq!(fs::read(work.game.version_jar(&r.backup)).unwrap(), b"old jar");
         let next = config(&work.game, "Pack").unwrap();
         assert_eq!((next.play_time_secs, next.last_played, next.memory_mb, next.java_path), (22, Some(99), Some(2048), cfg.java_path));

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ask } from "../../utils";
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { api } from "../../api";
 import type { SavedServer, ServerStatus } from "../../api/types";
 import { useGameStore } from "../../stores/game";
-import { errText, t } from "../../i18n";
+import { errKey, errText, t } from "../../i18n";
 
 // 版本管理 → 服务器：游戏「多人游戏」里那张列表（servers.dat），能查延迟和在线人数，一键启动并进服
 const props = defineProps<{ versionId: string; gameDir: string; running: boolean }>();
@@ -19,13 +19,17 @@ const servers = ref<SavedServer[] | null>(null);
 const pings = reactive<Record<string, Ping>>({});
 const busy = ref(false);
 const draft = ref({ name: "", address: "" });
-const editing = ref<{ index: number; name: string; address: string } | null>(null);
+const editing = ref<{ index: number; name: string; address: string; original: SavedServer } | null>(null);
+const rowLocked = computed(() => busy.value || props.running || !!editing.value);
 
 const lockedTip = computed(() => (props.running ? t("servers.locked") : ""));
 
 onMounted(load);
+watch(() => props.running, running => { if (!running) load(); });
 
 async function load() {
+  editing.value = null;
+  servers.value = null;
   try {
     servers.value = await api.serverList(props.versionId);
     pingAll();
@@ -56,6 +60,7 @@ async function edit(run: () => Promise<SavedServer[]>, done?: string) {
     return true;
   } catch (e) {
     emit("message", false, errText(e));
+    if (errKey(e) === "err.serversChanged") await load();
     return false;
   } finally {
     busy.value = false;
@@ -74,7 +79,7 @@ async function add() {
 async function saveEdit() {
   const e = editing.value;
   if (!e) return;
-  if (await edit(() => api.serverUpdate(props.versionId, e.index, e.name, e.address))) {
+  if (await edit(() => api.serverUpdate(props.versionId, e.index, e.name, e.address, e.original))) {
     if (!pings[e.address.trim()]) ping(e.address.trim());
     editing.value = null;
   }
@@ -82,11 +87,11 @@ async function saveEdit() {
 
 async function remove(index: number, s: SavedServer) {
   if (!(await ask(t("servers.confirmDelete", { name: s.name, ip: s.ip })))) return;
-  await edit(() => api.serverRemove(props.versionId, index));
+  await edit(() => api.serverRemove(props.versionId, index, s));
 }
 
-function move(index: number, delta: number) {
-  edit(() => api.serverMove(props.versionId, index, index + delta));
+function move(index: number, delta: number, s: SavedServer) {
+  edit(() => api.serverMove(props.versionId, index, index + delta, s));
 }
 
 async function join(s: SavedServer) {
@@ -167,10 +172,10 @@ function latencyClass(ms: number) {
           </span>
           <span v-else class="row-actions">
             <button class="btn small primary" :disabled="!!game.launching" :title="$t('servers.joinTip')" @click="join(s)">{{ $t("servers.join") }}</button>
-            <button class="btn small" :disabled="busy || running || i === 0" :title="lockedTip || $t('buttons.up')" @click="move(i, -1)">↑</button>
-            <button class="btn small" :disabled="busy || running || i === (servers?.length ?? 0) - 1" :title="lockedTip || $t('buttons.down')" @click="move(i, 1)">↓</button>
-            <button class="btn small" :disabled="busy || running" :title="lockedTip" @click="editing = { index: i, name: s.name, address: s.ip }">{{ $t("buttons.edit") }}</button>
-            <button class="btn small" :disabled="busy || running" :title="lockedTip" @click="remove(i, s)">{{ $t("common.delete") }}</button>
+            <button class="btn small" :disabled="rowLocked || i === 0" :title="lockedTip || $t('buttons.up')" @click="move(i, -1, s)">↑</button>
+            <button class="btn small" :disabled="rowLocked || i === (servers?.length ?? 0) - 1" :title="lockedTip || $t('buttons.down')" @click="move(i, 1, s)">↓</button>
+            <button class="btn small" :disabled="rowLocked" :title="lockedTip" @click="editing = { index: i, name: s.name, address: s.ip, original: s }">{{ $t("buttons.edit") }}</button>
+            <button class="btn small" :disabled="rowLocked" :title="lockedTip" @click="remove(i, s)">{{ $t("common.delete") }}</button>
           </span>
         </td>
       </tr>

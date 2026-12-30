@@ -3,7 +3,15 @@ import { computed, reactive, ref } from "vue";
 import { api, onInstallProgress } from "../api";
 import type { DownloadReport, InstalledVersion, LoaderKind, LoaderVersion, OptiFineVersion, Progress, Stage, VersionManifest } from "../api/types";
 import { loaderLabel } from "../utils";
-import { t } from "../i18n";
+import { errKey, t } from "../i18n";
+
+export function totalPlayTime(installed: InstalledVersion[]) {
+  const longest = new Map<string, number>();
+  for (const v of installed) {
+    for (const { id, secs } of v.playSegments) longest.set(id, Math.max(longest.get(id) ?? 0, secs));
+  }
+  return [...longest.values()].reduce((sum, secs) => sum + secs, 0);
+}
 
 export interface InstallJob {
   versionId: string;
@@ -22,7 +30,7 @@ export interface InstallJob {
   doneText?: string;
   /** 后端登记了取消标志的任务才显示「取消」（导出整合包这类没有） */
   cancellable: boolean;
-  /** 用户点了取消：结束后显示「已取消」而不是错误 */
+  /** 运行中表示请求取消，结束后表示确实取消 */
   cancelling?: boolean;
 }
 
@@ -59,6 +67,12 @@ export const useVersionsStore = defineStore("versions", () => {
     installed.value = await api.listInstalledVersions();
   }
 
+  function failJob(job: InstallJob, e: unknown) {
+    job.status = "failed";
+    job.error = String(e);
+    job.cancelling = errKey(e) === "err.cancelled";
+  }
+
   const install = (versionId: string) => runInstall(versionId, api.installVersion);
   /** 补全 / 继续安装任意已安装的版本 */
   const repair = (versionId: string) => runInstall(versionId, api.repairVersion);
@@ -73,8 +87,7 @@ export const useVersionsStore = defineStore("versions", () => {
       if (job.report.failed.length) job.error = t("progress.filesFailed", { n: job.report.failed.length, reason: job.report.failed[0].reason });
       else if (task === api.repairVersion || installedIds.value.has(versionId)) resourcesRevision.value++;
     } catch (e) {
-      job.status = "failed";
-      job.error = String(e);
+      failJob(job, e);
     }
     await loadInstalled();
   }
@@ -90,8 +103,7 @@ export const useVersionsStore = defineStore("versions", () => {
       job.status = "done";
       job.resultId = id;
     } catch (e) {
-      job.status = "failed";
-      job.error = String(e);
+      failJob(job, e);
     }
     await loadInstalled();
   }
@@ -106,13 +118,12 @@ export const useVersionsStore = defineStore("versions", () => {
       job.resultId = await api.installOptifine(jobId, mc, of, forge?.id ?? null, name);
       job.status = "done";
     } catch (e) {
-      job.status = "failed";
-      job.error = String(e);
+      failJob(job, e);
     }
     await loadInstalled();
   }
 
-  /** 请求取消；任务随后以失败结束，界面显示「已取消」 */
+  /** 请求取消时还不知道最终结果，换入或回滚仍可能失败。 */
   async function cancel(versionId: string) {
     const job = jobs[versionId];
     if (!job || job.status !== "running") return;
@@ -136,5 +147,5 @@ export const useVersionsStore = defineStore("versions", () => {
     return jobs[versionId];
   }
 
-  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, repair, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob, resourcesRevision };
+  return { manifest, manifestError, installed, installedIds, jobs, jobList, running, loadManifest, loadInstalled, install, repair, installLoader, installOptifine, cancel, dismiss, trackLaunch, startJob, failJob, resourcesRevision };
 });

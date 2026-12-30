@@ -7,6 +7,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, inTauri } from "../api";
 import type { CompatReport, LocalResource, Project, ResourceKind, ResourceSource, SearchPage, SortBy, TargetInfo } from "../api/types";
 import { useVersionsStore } from "../stores/versions";
+import { useGameStore } from "../stores/game";
 import { formatBytes, formatDate, loaderLabel } from "../utils";
 import ResourceDialog from "../components/ResourceDialog.vue";
 import CommunitySources from "../components/CommunitySources.vue";
@@ -15,6 +16,7 @@ import { browseCommunity } from "../community";
 import { errText, locale, t } from "../i18n";
 
 const versions = useVersionsStore();
+const game = useGameStore();
 const route = useRoute();
 
 const versionId = ref<string>("");
@@ -60,19 +62,22 @@ const cfMirror = ref(false);
 
 const local = ref<LocalResource[]>([]);
 const localLoading = ref(false);
+const locked = computed(() => game.launching === versionId.value || game.running.some(r => r.versionId === versionId.value));
 const compat = ref<Record<string, CompatReport>>({});
 const checking = ref(false);
 
 async function checkCompat() {
+  const seq = localSeq;
   checking.value = true;
   error.value = null;
   try {
     const list = await api.localCompat(versionId.value);
+    if (seq !== localSeq) return;
     compat.value = Object.fromEntries(list.map((c) => [c.filename, c.report]));
   } catch (e) {
-    error.value = errText(e);
+    if (seq === localSeq) error.value = errText(e);
   } finally {
-    checking.value = false;
+    if (seq === localSeq) checking.value = false;
   }
 }
 
@@ -104,38 +109,39 @@ onMounted(async () => {
 
 const isVanillaMod = computed(() => kind.value === "mod" && target.value && !target.value.loader);
 
-watch([versionId, kind], async (_, __, invalidate) => {
+let localSeq = 0;
+watch([versionId, kind], loadTarget);
+
+async function loadTarget() {
   ++searchSeq;
-  let stale = false;
-  invalidate(() => { stale = true; });
-  if (isModpack.value) {
-    if (tab.value === "installed") tab.value = "browse";
-    target.value = null;
-    offset.value = 0;
-    await refresh();
-    return;
-  }
-  if (!versionId.value) {
-    target.value = null;
-    offset.value = 0;
-    await refresh();
-    return;
-  }
+  const seq = ++localSeq;
+  local.value = [];
+  compat.value = {};
+  checking.value = false;
+  localLoading.value = !!versionId.value && !isModpack.value;
+  target.value = null;
   error.value = null;
+  if (isModpack.value || !versionId.value) {
+    if (isModpack.value && tab.value === "installed") tab.value = "browse";
+    offset.value = 0;
+    await refresh();
+    return;
+  }
   try {
     const next = await api.resourceTarget(versionId.value, kind.value);
-    if (stale) return;
+    if (seq !== localSeq) return;
     target.value = next;
     cfMirror.value = target.value.curseforgeViaMirror;
   } catch (e) {
-    if (stale) return;
+    if (seq !== localSeq) return;
     error.value = errText(e);
     searching.value = false;
+    localLoading.value = false;
     return;
   }
   offset.value = 0;
   await refresh();
-});
+}
 
 watch([source, sort], () => {
   offset.value = 0;
@@ -198,10 +204,15 @@ function go(delta: number) {
   search();
 }
 
-let localSeq = 0;
 async function loadLocal() {
-  if (!versionId.value) return;
+  if (!versionId.value || isModpack.value) return;
+  if (!target.value) {
+    if (!localLoading.value) await loadTarget();
+    return;
+  }
   const seq = ++localSeq;
+  error.value = null;
+  checking.value = false;
   compat.value = {};
   localLoading.value = true;
   try {
@@ -215,21 +226,29 @@ async function loadLocal() {
 }
 
 async function toggle(r: LocalResource) {
+  const id = versionId.value, type = kind.value, seq = localSeq;
+  if (locked.value) return;
   try {
-    r.filename = await api.localResourceToggle(versionId.value, kind.value, r.filename, !r.enabled);
+    const filename = await api.localResourceToggle(id, type, r.filename, !r.enabled);
+    if (seq !== localSeq) return;
+    r.filename = filename;
     r.enabled = !r.enabled;
   } catch (e) {
-    error.value = errText(e);
+    if (seq === localSeq) error.value = errText(e);
   }
 }
 
 async function remove(r: LocalResource) {
+  const id = versionId.value, type = kind.value, seq = localSeq;
+  if (locked.value) return;
   if (!(await ask(t("resources.confirmDelete", { name: r.title ?? r.filename })))) return;
+  if (seq !== localSeq || locked.value) return;
   try {
-    await api.localResourceDelete(versionId.value, kind.value, r.filename);
+    await api.localResourceDelete(id, type, r.filename);
+    if (seq !== localSeq) return;
     local.value = local.value.filter((x) => x !== r);
   } catch (e) {
-    error.value = errText(e);
+    if (seq === localSeq) error.value = errText(e);
   }
 }
 
@@ -388,11 +407,11 @@ function formatCount(n: number) {
               </td>
               <td class="num muted">{{ r.size ? formatBytes(r.size) : $t("buttons.folder") }}</td>
               <td class="num actions">
-                <button class="btn small" @click="toggle(r)">{{ r.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
-                <button class="btn small" @click="remove(r)">{{ $t("common.delete") }}</button>
+                <button class="btn small" :disabled="locked" :title="locked ? $t('instance.quitFirst') : ''" @click="toggle(r)">{{ r.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
+                <button class="btn small" :disabled="locked" :title="locked ? $t('instance.quitFirst') : ''" @click="remove(r)">{{ $t("common.delete") }}</button>
               </td>
             </tr>
-            <tr v-if="!local.length"><td colspan="3" class="muted">{{ $t("resources.empty") }}</td></tr>
+            <tr v-if="target && !error && !local.length"><td colspan="3" class="muted">{{ $t("resources.empty") }}</td></tr>
           </tbody>
         </table>
       </template>

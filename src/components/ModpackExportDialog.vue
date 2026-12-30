@@ -64,8 +64,7 @@ async function start() {
     job.status = "done";
     job.doneText = t("export.done", { path: r.path, linked: r.linked, bundled: r.bundled });
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
   }
 }
 </script>

@@ -76,8 +76,7 @@ async function install() {
     job.doneText = t("mp.installDone");
     await refresh();
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
     error.value = errText(e);
   } finally {
     installing.value = false;

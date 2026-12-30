@@ -77,13 +77,16 @@ async function install(issue: ModIssue) {
     job.progress = null;
     job.report = await api.resourceInstall(jobId, "mod", id, plan);
     const failed = job.report.failed;
+    if (failed.length && job.cancelling) {
+      job.status = "failed";
+      return;
+    }
     if (failed.length) throw new Error(t("progress.filesFailed", { n: failed.length, reason: failed[0].reason }));
     job.status = "done";
     versions.resourcesRevision++;
   } catch (e) {
-    if (errKey(e) === "err.cancelled" || job.cancelling) return;
-    job.status = "failed";
-    job.error = errText(e);
+    if (errKey(e) === "err.cancelled") return;
+    versions.failJob(job, e);
     throw e;
   } finally {
     if (job.status === "running") versions.dismiss(jobId);

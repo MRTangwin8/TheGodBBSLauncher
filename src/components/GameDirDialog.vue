@@ -20,7 +20,7 @@ const settings = useSettingsStore();
 const source = computed(() => (props.fromLegacy ? props.info.legacy : props.info.current));
 const target = ref(props.fromLegacy ? props.info.current : (props.initial ?? props.info.recommended));
 const moveFiles = ref(true);
-const mine = ref<DirStats | null>(null);
+const mine = ref<DirStats | null>();
 const dest = ref<DirStats | null>(null);
 const busy = ref(false);
 const progress = ref<MigrateProgress | null>(null);
@@ -35,7 +35,8 @@ const percent = computed(() => {
   return p?.totalBytes ? Math.min(100, Math.round((p.bytes / p.totalBytes) * 100)) : 0;
 });
 const sameAsCurrent = computed(() => norm(target.value) === norm(source.value));
-const hasOld = computed(() => !!mine.value?.exists && !mine.value.empty);
+const canMove = computed(() => !mine.value || (mine.value.exists && !mine.value.empty));
+const willMove = computed(() => canMove.value && (props.fromLegacy || moveFiles.value));
 const blocked = computed(() => {
   if (game.launching || game.running.length) return t("gameDir.gameRunning");
   if (!target.value.trim()) return t("gameDir.pickTarget");
@@ -47,12 +48,21 @@ function norm(p: string) {
   return p.replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
 }
 
+let request = 0;
 async function refresh() {
-  mine.value = await api.dirStats(source.value).catch(() => null);
-  dest.value = target.value.trim() ? await api.dirStats(target.value.trim()).catch(() => null) : null;
+  const seq = ++request;
+  const path = target.value.trim();
+  dest.value = null;
+  if (!path) return;
+  const stats = await api.dirStats(path).catch(() => null);
+  if (seq === request && path === target.value.trim()) dest.value = stats;
 }
 
-onMounted(refresh);
+let scanning: Promise<void> | undefined;
+onMounted(() => {
+  scanning = api.dirStats(source.value).catch(() => null).then(stats => { mine.value = stats; });
+  refresh();
+});
 
 async function pick() {
   if (!inTauri) {
@@ -66,13 +76,24 @@ async function pick() {
   }
 }
 
+let attempt = 0;
+const waiting = ref(false);
 async function run() {
+  const current = ++attempt;
   error.value = "";
   busy.value = true;
   progress.value = null;
+  if (willMove.value) {
+    // Windows 上统计占着子文件夹时，改名会被拒绝，所以等它结束再搬
+    waiting.value = true;
+    await scanning;
+    if (current !== attempt) return;
+    waiting.value = false;
+  }
+  const move = willMove.value;
   unlisten = await onMigrateProgress((p) => (progress.value = p));
   try {
-    report.value = await api.gameDirMigrate(target.value.trim(), props.fromLegacy || (moveFiles.value && hasOld.value), props.fromLegacy);
+    report.value = await api.gameDirMigrate(target.value.trim(), move, props.fromLegacy);
     await settings.load();
     await useVersionsStore().loadInstalled();
   } catch (e) {
@@ -82,6 +103,12 @@ async function run() {
     unlisten?.();
     unlisten = undefined;
   }
+}
+
+function cancel() {
+  if (!waiting.value) return api.gameDirMigrateCancel();
+  attempt++;
+  waiting.value = busy.value = false;
 }
 
 function dismiss() {
@@ -112,7 +139,8 @@ function dismiss() {
           <div class="path-row">
             <span class="label muted">{{ fromLegacy ? $t("gameDir.oldLabel") : $t("gameDir.nowLabel") }}</span>
             <span class="break">{{ source }}</span>
-            <span v-if="mine?.exists" class="muted small">{{ $t("gameDir.stats", { n: mine.files, size: formatBytes(mine.bytes) }) }}</span>
+            <span v-if="mine === undefined" class="muted small">{{ $t("gameDir.stage.scanning") }}</span>
+            <span v-else-if="mine?.exists" class="muted small">{{ $t("gameDir.stats", { n: mine.files, size: formatBytes(mine.bytes) }) }}</span>
           </div>
           <div class="path-row">
             <span class="label muted">{{ $t("gameDir.toLabel") }}</span>
@@ -125,14 +153,14 @@ function dismiss() {
           <p v-if="!fromLegacy && target !== info.recommended" class="small">
             <a @click="target = info.recommended; refresh()">{{ $t("gameDir.useRecommended") }}</a>
           </p>
-          <p v-if="dest?.exists && !dest.empty && !moveFiles" class="muted small">{{ $t("gameDir.destHasFiles", { n: dest.files }) }}</p>
+          <p v-if="dest?.exists && !dest.empty && !willMove" class="muted small">{{ $t("gameDir.destHasFiles", { n: dest.files }) }}</p>
 
           <p v-if="fromLegacy" class="muted small">{{ $t("gameDir.legacyHint") }}</p>
-          <div v-if="hasOld && !fromLegacy" class="choice">
+          <div v-if="canMove && !fromLegacy" class="choice">
             <label><input v-model="moveFiles" type="radio" :value="true" :disabled="busy" /> {{ $t("gameDir.move") }}</label>
             <label><input v-model="moveFiles" type="radio" :value="false" :disabled="busy" /> {{ $t("gameDir.noMove") }}</label>
           </div>
-          <p v-if="hasOld && (moveFiles || fromLegacy)" class="muted small">
+          <p v-if="willMove" class="muted small">
             {{ $t("gameDir.moveHint") }}
           </p>
 
@@ -154,9 +182,9 @@ function dismiss() {
         </template>
         <template v-else>
           <span class="grow" />
-          <button v-if="busy" class="btn" @click="api.gameDirMigrateCancel()">{{ $t("gameDir.cancel") }}</button>
+          <button v-if="busy" class="btn" @click="cancel">{{ $t("gameDir.cancel") }}</button>
           <button v-else class="btn" @click="dismiss">{{ $t("common.close") }}</button>
-          <button class="btn primary" :disabled="busy || !!blocked" @click="run">{{ busy ? $t("gameDir.migrating") : fromLegacy || (moveFiles && hasOld) ? $t("gameDir.start") : $t("common.confirm") }}</button>
+          <button class="btn primary" :disabled="busy || !!blocked" @click="run">{{ busy ? $t("gameDir.migrating") : willMove ? $t("gameDir.start") : $t("common.confirm") }}</button>
         </template>
       </div>
     </div>

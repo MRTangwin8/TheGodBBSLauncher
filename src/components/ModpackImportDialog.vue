@@ -51,8 +51,7 @@ async function start() {
     job.resultId = await api.modpackImport(job.versionId, props.path, n, origin);
     job.status = "done";
   } catch (e) {
-    job.status = "failed";
-    job.error = errText(e);
+    versions.failJob(job, e);
   }
   await versions.loadInstalled();
 }

@@ -491,6 +491,8 @@ pub fn copy_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
         }
         let mut inst = crate::engine::instance::load(game, new);
         inst.play_time_secs = 0;
+        inst.play_id.clear();
+        inst.play_history.clear();
         inst.last_played = None;
         crate::engine::instance::save(game, new, &inst)
     })();
@@ -556,6 +558,7 @@ pub struct InstalledVersion {
     /// 实际的 Minecraft 版本（沿 inheritsFrom 找到底）
     pub mc_version: Option<String>,
     pub play_time_secs: u64,
+    pub play_segments: Vec<crate::engine::instance::PlaySegment>,
     pub last_played: Option<u64>,
     /// 来自哪个整合包（名字）
     pub modpack: Option<String>,
@@ -586,6 +589,7 @@ pub async fn list_installed(game: &GameDir) -> Result<Vec<InstalledVersion>> {
                 || v.inherits_from.is_some(),
             mc_version: crate::engine::meta::version::base_minecraft_version(&game.versions(), &id).await.ok(),
             play_time_secs: inst.play_time_secs,
+            play_segments: inst.play_segments(&id),
             last_played: inst.last_played,
             modpack: inst.modpack.map(|m| m.name),
             incomplete: is_marked_incomplete(game, &id) || crate::engine::modpack::pending::exists(&game.versions().join(&id)),
@@ -776,6 +780,8 @@ mod tests {
         std::fs::write(src.join("mods").join("a.jar"), b"mod").unwrap();
         let mut inst = crate::engine::instance::load(&game, "pack");
         inst.play_time_secs = 99;
+        inst.play_id = "current".into();
+        inst.play_history.push(crate::engine::instance::PlaySegment { id: "old".into(), secs: 40 });
         crate::engine::instance::save(&game, "pack", &inst).unwrap();
 
         copy_version(&game, "pack", "pack 2").unwrap();
@@ -785,7 +791,10 @@ mod tests {
         assert!(game.version_jar("pack 2").is_file());
         assert!(!game.versions().join("pack 2").join("pack.json").exists());
         assert_eq!(std::fs::read(game.versions().join("pack 2").join("mods").join("a.jar")).unwrap(), b"mod");
-        assert_eq!(crate::engine::instance::load(&game, "pack 2").play_time_secs, 0);
+        let copy = crate::engine::instance::load(&game, "pack 2");
+        assert_eq!(copy.play_time_secs, 0);
+        assert!(copy.play_history.is_empty() && copy.play_id.is_empty());
+        assert_eq!(copy.play_segments("pack 2")[0].id, "pack 2");
         assert_eq!(crate::engine::instance::load(&game, "pack").play_time_secs, 99, "原版本不动");
         assert!(copy_version(&game, "pack", "pack 2").is_err(), "重名");
         assert!(copy_version(&game, "pack", "CON").is_err());

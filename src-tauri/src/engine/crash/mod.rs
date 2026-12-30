@@ -300,6 +300,12 @@ pub fn keep_for_clean_exit(analysis: &mut CrashAnalysis) {
     analysis.findings.retain(|f| f.severity == Severity::Error && !f.generic);
 }
 
+// 正常关闭的日志也可能有 Mixin 等错误，只有明确的加载失败才推翻退出码 0。
+pub fn loading_failed(analysis: &CrashAnalysis) -> bool {
+    analysis.findings.iter().any(|f| matches!(f.id.as_str(),
+        "fabric-missing-dependency" | "fabric-wrong-dependency-version" | "forge-missing-dependency" | "mod-init-failed"))
+}
+
 /// 日志显示游戏是自己正常关闭的：结尾附近有 Minecraft 关闭时打的 `Stopping!`，而且没有崩溃的迹象。
 /// 不少模组会让正常关闭的游戏退出码不是 0（关闭时还有线程没停、模组自己调用了 exit 等），
 /// 只看退出码会把这种情况误报成「异常退出」

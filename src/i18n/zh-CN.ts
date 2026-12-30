@@ -314,6 +314,9 @@ export default {
   },
   log: {
     crashNotice: "「{id}」异常退出了",
+    loadNotice: "「{id}」没能正常加载",
+    loadFailed: "游戏没能正常加载，请看下方的分析",
+    closedTitle: "游戏已正常关闭，不过日志里有这些问题",
     viewReason: "看看原因",
     killed: "已手动结束",
     exitOk: "游戏已正常退出",
@@ -1109,6 +1112,7 @@ export default {
     maintaining: "正在处理存档、修改服务器列表或替换资源文件，请等操作完成再启动游戏",
     worldBusy: "游戏正在启动或运行，请先退出游戏再处理存档备份",
     serversBusy: "游戏正在启动或运行，请先退出游戏再改服务器列表，以免改动被覆盖",
+    serversChanged: "服务器列表已经变了（可能刚在游戏里改过），刷新一下再试",
     resource: {
       precheck: "前置模组下载失败，无法预检，请重试",
       pending: "整合包还有文件没下完，请先继续安装。",
@@ -1200,6 +1204,7 @@ export default {
       vanillaFailed: "原版 {mc} 有 {n} 个文件下载失败：{reason}",
       download: "下载 {path} 失败：{reason}",
       nameTaken: "已经有名为「{name}」的版本了，换个名字吧",
+      folderOccupied: "已经有名为「{name}」的文件夹，里面有其他文件（可能是存档），请换个名字，或自己把它移走",
     },
     loader: {
       unsupported: "{loader} 不支持 Minecraft {mc}",
