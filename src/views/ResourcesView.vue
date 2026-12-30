@@ -21,7 +21,7 @@ const versionId = ref<string>("");
 const kind = ref<ResourceKind>("mod");
 const source = ref<ResourceSource | "klpbbs">("modrinth");
 const tab = ref<"browse" | "installed" | "community">("browse");
-const query = ref("");
+const query = ref(typeof route.query.q === "string" ? route.query.q : "");
 const names = shallowRef<typeof import("../mod-search")>();
 const candidates = ref<ModName[]>([]);
 const translated = ref("");
@@ -405,7 +405,6 @@ function formatCount(n: number) {
     :kind="kind"
     :version-id="versionId"
     @close="dialog = null"
-    @installed="tab === 'installed' && loadLocal()"
   />
   <ModpackVersionDialog v-if="modpackDialog" :project="modpackDialog" @close="modpackDialog = null" />
 </template>

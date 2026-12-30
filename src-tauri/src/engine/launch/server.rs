@@ -46,20 +46,7 @@ pub fn parse_server(input: &str) -> Option<(String, Option<u16>)> {
 
 /// 这个游戏版本认不认 Quick Play 参数（`--quickPlayMultiplayer`，1.20 / 23w14a 起）
 fn supports_quick_play(mc: &str) -> bool {
-    let mc = mc.trim();
-    // 快照：23w14a 之后
-    if let Some((yy, rest)) = mc.split_once('w') {
-        if let (Ok(year), Some(week)) = (yy.parse::<u32>(), rest.get(..2).and_then(|w| w.parse::<u32>().ok())) {
-            return year > 23 || (year == 23 && week >= 14);
-        }
-    }
-    let mut parts = mc.split(['.', '-']);
-    let Some(first) = parts.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
-    if first != 1 {
-        // 2026 年起的新命名（26.1 之类），都比 1.20 新
-        return first > 1;
-    }
-    parts.next().and_then(|p| p.parse::<u32>().ok()).is_some_and(|minor| minor >= 20)
+    super::since(mc, 20, (23, 14))
 }
 
 /// 进服务器要追加的游戏参数

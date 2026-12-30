@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 use super::vault::Vault;
 use super::{Account, AccountKind, Secret};
@@ -25,6 +27,14 @@ pub struct AccountStore {
     path: PathBuf,
     vault: Vault,
     data: AccountsFile,
+    locks: HashMap<String, AccountLocks>,
+}
+
+// 等待皮肤下载时，启动游戏仍然可以刷新登录。
+#[derive(Clone, Default)]
+pub struct AccountLocks {
+    pub refresh: Arc<Mutex<()>>,
+    pub skin: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,7 +47,7 @@ pub struct AccountList {
 impl AccountStore {
     pub fn load(path: PathBuf, vault: Vault) -> Self {
         let data = crate::engine::fsutil::read_json(&path).unwrap_or_default();
-        Self { path, vault, data }
+        Self { path, vault, data, locks: HashMap::new() }
     }
 
     fn save(&self) -> Result<()> {
@@ -51,7 +61,29 @@ impl AccountStore {
 
     pub fn selected(&self) -> Option<&Account> {
         let id = self.data.selected.as_ref()?;
-        self.data.accounts.iter().find(|a| &a.id == id)
+        self.get(id)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Account> {
+        self.data.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn microsoft_locks(&mut self, id: &str) -> Result<AccountLocks> {
+        if !self.get(id).is_some_and(|a| a.kind == AccountKind::Microsoft) {
+            return Err(Error::coded("auth.msRequired", &[], "请选择已登录的微软账号"));
+        }
+        Ok(self.locks.entry(id.to_owned()).or_default().clone())
+    }
+
+    // 网络请求期间可能已经切换、删除或重新登录，不能用 upsert 覆盖用户的选择。
+    pub fn update_session(&mut self, id: &str, name: &str, uuid: &str, secret: &Secret) -> Result<()> {
+        let account = self.data.accounts.iter_mut().find(|a| a.id == id)
+            .ok_or_else(|| Error::coded("auth.msLost", &[], "正版登录信息丢失，请重新登录"))?;
+        let sealed = self.vault.encrypt(&serde_json::to_string(secret)?)?;
+        account.name = name.to_owned();
+        account.uuid = uuid.to_owned();
+        self.data.secrets.insert(id.to_owned(), sealed);
+        self.save()
     }
 
     /// 新增或更新（同类型、同 UUID、同服务器视为同一个账号），并设为当前账号
@@ -78,6 +110,7 @@ impl AccountStore {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
+        self.locks.remove(id);
         self.data.accounts.retain(|a| a.id != id);
         self.data.secrets.remove(id);
         if self.data.selected.as_deref() == Some(id) {
@@ -122,6 +155,33 @@ mod tests {
 
     fn acc(name: &str, uuid: &str) -> Account {
         Account { id: uuid::Uuid::new_v4().to_string(), kind: AccountKind::Microsoft, name: name.into(), uuid: uuid.into(), server: None, server_name: None }
+    }
+
+    #[test]
+    fn skin_changes_require_an_existing_microsoft_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::load(dir.path().join("accounts.json"), Vault::from_key(&[1; 32]));
+        for kind in [AccountKind::Offline, AccountKind::Yggdrasil] {
+            let a = store.upsert(Account { kind, ..acc("Player", "uuid") }, None).unwrap();
+            assert!(matches!(store.microsoft_locks(&a.id), Err(Error::Coded { key: "auth.msRequired", .. })));
+        }
+        assert!(store.microsoft_locks("missing").is_err());
+    }
+
+    #[test]
+    fn refreshed_profile_persists_uuid_without_reselecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        let mut s = AccountStore::load(path.clone(), Vault::from_key(&[1; 32]));
+        let a = s.upsert(Account { kind: AccountKind::Yggdrasil, ..acc("A", "u1") }, None).unwrap();
+        let b = s.upsert(acc("B", "u2"), None).unwrap();
+        let secret = Secret { expires_at: 123, ..Default::default() };
+        s.update_session(&a.id, "C", "u3", &secret).unwrap();
+        let saved = AccountStore::load(path, Vault::from_key(&[1; 32]));
+        let updated = saved.get(&a.id).unwrap();
+        assert_eq!((&*updated.name, &*updated.uuid), ("C", "u3"));
+        assert_eq!(saved.secret(&a.id).unwrap().unwrap().expires_at, 123);
+        assert_eq!(saved.selected().unwrap().id, b.id);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ask } from "../utils";
+import { mergeForm } from "../form-merge";
 import { notice } from "../dialogs";
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -9,16 +10,21 @@ import type { InstallPlan, InstanceInfo, InstanceSettings, JavaInstall, LocalRes
 import { useGameStore } from "../stores/game";
 import { useSettingsStore } from "../stores/settings";
 import { useVersionsStore } from "../stores/versions";
+import { useModpackStore } from "../stores/modpack";
 import { formatBytes, formatDuration, loaderLabel, timeAgo } from "../utils";
 import ScreenshotGallery from "../components/instance/ScreenshotGallery.vue";
 import PackList from "../components/instance/PackList.vue";
 import ServerList from "../components/instance/ServerList.vue";
+import CopyOptions from "../components/instance/CopyOptions.vue";
+import ModHealthPanel from "../components/instance/ModHealthPanel.vue";
+import ModpackUpdateDialog from "../components/ModpackUpdateDialog.vue";
 import { errKey, errText, locale, t } from "../i18n";
 
 // 版本管理 → 管理：单个版本的 Java / 内存 / 参数、模组、存档
 const route = useRoute();
 const router = useRouter();
 const versions = useVersionsStore();
+const packs = useModpackStore();
 const game = useGameStore();
 const settings = useSettingsStore();
 
@@ -29,7 +35,8 @@ const running = computed(() => game.running.some((r) => r.versionId === id.value
 type Tab = "settings" | "mods" | "resourcepacks" | "shaders" | "saves" | "servers" | "screenshots";
 const tabs: Tab[] = ["settings", "mods", "resourcepacks", "shaders", "saves", "servers", "screenshots"];
 const tab = ref<Tab>(tabs.find((k) => k === route.query.tab) ?? "settings");
-watch(tab, (k) => router.replace({ query: { tab: k } }));
+watch(tab, (k) => { if (k !== route.query.tab) router.replace({ query: { tab: k } }); });
+watch(() => route.query.tab, (k) => { if (k === "mods") tab.value = "mods"; });
 
 const info = ref<InstanceInfo | null>(null);
 const loadError = ref("");
@@ -69,6 +76,7 @@ const form = ref<InstanceSettings | null>(null);
 const javas = ref<JavaInstall[]>([]);
 const memory = ref<MemoryInfo | null>(null);
 const saving = ref(false);
+const refreshingPack = ref(false);
 const dirty = computed(() => !!info.value && !!form.value && JSON.stringify(form.value) !== JSON.stringify(info.value.settings));
 
 const globalJava = computed(() => settings.settings?.javaPath ?? t("instance.javaAuto"));
@@ -94,7 +102,7 @@ async function pickJava() {
 }
 
 async function saveSettings() {
-  if (!form.value) return;
+  if (!form.value || refreshingPack.value || packs.updating.includes(id.value)) return;
   saving.value = true;
   message.value = null;
   const oldDir = info.value?.gameDir;
@@ -118,6 +126,9 @@ async function saveSettings() {
 // ---- 模组 ----
 const mods = ref<LocalResource[] | null>(null);
 const modsBusy = ref(false);
+const fixing = ref(false);
+const healthRevision = ref(0);
+const processing = computed(() => running.value || game.launching === id.value || planning.value || updating.value || checking.value);
 const modFilter = ref("");
 const displayName = ref<typeof import("../mod-search").displayName>();
 watch([tab, locale], async () => {
@@ -135,6 +146,7 @@ const shownMods = computed(() => {
 const enabledCount = computed(() => (mods.value ?? []).filter((m) => m.enabled).length);
 
 watch(() => versions.resourcesRevision, () => {
+  healthRevision.value++;
   updates.value = null;
   if (tab.value === "mods") loadMods();
   else mods.value = null;
@@ -159,6 +171,7 @@ async function toggleMod(m: LocalResource) {
   try {
     m.filename = await api.localResourceToggle(id.value, "mod", m.filename, !m.enabled);
     m.enabled = !m.enabled;
+    healthRevision.value++;
     updates.value = null;
   } catch (e) {
     fail(e);
@@ -265,6 +278,7 @@ async function applyUpdates() {
         message.value = { ok: false, text: t("instance.updateFailed", { reason: job.error }) };
       } else {
         message.value = { ok: true, text: t("instance.updated", { n: plan.items.filter((i) => i.requiredBy === null).length }) };
+        healthRevision.value++;
         updates.value = null;
         await loadMods();
       }
@@ -291,6 +305,7 @@ async function deleteMod(m: LocalResource) {
   try {
     await api.localResourceDelete(id.value, "mod", m.filename);
     mods.value = (mods.value ?? []).filter((x) => x !== m);
+    healthRevision.value++;
     updates.value = null;
   } catch (e) {
     fail(e);
@@ -355,6 +370,18 @@ async function deleteBackup(b: WorldBackup) {
 function fullTime(unix: number) {
   return new Date(unix * 1000).toLocaleString(locale.value, { hour12: false });
 }
+
+watch(() => packs.revision.get(id.value), async () => {
+  try {
+    refreshingPack.value = true;
+    const next = await api.instanceInfo(id.value);
+    form.value = form.value && info.value ? mergeForm(form.value, info.value.settings, next.settings) : { ...next.settings };
+    info.value = next;
+    worlds.value = null;
+    if (tab.value === "saves") await loadSaves();
+  } catch (e) { fail(e); }
+  finally { refreshingPack.value = false; }
+});
 </script>
 
 <template>
@@ -375,7 +402,7 @@ function fullTime(unix: number) {
     <template v-else-if="info && form">
       <div class="box-body bar">
         <div class="tabs">
-          <a v-for="k in tabs" :key="k" :class="{ active: tab === k }" @click="tab = k">{{ $t(`instance.tab.${k}`) }}</a>
+          <a v-for="k in tabs" :key="k" :class="{ active: tab === k }" @click="!fixing && (tab = k)">{{ $t(`instance.tab.${k}`) }}</a>
         </div>
         <span v-if="running" class="playing">● {{ $t("versions.playing") }}</span>
         <button class="btn small" @click="openFolder(info.gameDir)">{{ $t("instance.openGameDir") }}</button>
@@ -384,6 +411,7 @@ function fullTime(unix: number) {
 
       <!-- 启动设置 -->
       <div v-if="tab === 'settings'" class="box-body form">
+        <ModpackUpdateDialog v-if="info.modpack && version" :instance="version" :pack="info.modpack" :baseline="info.modpackBaseline" :dirty="dirty" />
         <p class="muted small"><i18n-t keypath="instance.scopeHint"><span>{{ id }}</span><RouterLink to="/settings">{{ $t("nav.settings") }}</RouterLink></i18n-t></p>
 
         <label class="row">
@@ -439,9 +467,14 @@ function fullTime(unix: number) {
         </label>
 
         <div class="row">
+          <span class="label">{{ $t("keys.label") }}</span>
+          <CopyOptions :version-id="id" :disabled="running || game.launching === id || saving || form.isolated !== info.settings.isolated" />
+        </div>
+
+        <div class="row">
           <span class="label" />
           <span class="field"><span class="line">
-            <button class="btn primary" :disabled="saving || planning || updating || !dirty" @click="saveSettings">{{ saving ? $t("instance.saving") : $t("common.save") }}</button>
+            <button class="btn primary" :disabled="saving || planning || updating || refreshingPack || packs.updating.includes(id) || !dirty" @click="saveSettings">{{ saving ? $t("instance.saving") : $t("common.save") }}</button>
             <button class="btn" :disabled="saving || !dirty" @click="form = { ...info.settings }">{{ $t("instance.revert") }}</button>
           </span></span>
         </div>
@@ -451,21 +484,22 @@ function fullTime(unix: number) {
       <template v-else-if="tab === 'mods'">
         <div class="box-body bar">
           <input v-model="modFilter" class="input grow" :placeholder="$t('instance.searchMods')" />
-          <button class="btn small" :disabled="modsBusy" @click="loadMods">{{ $t("common.refresh") }}</button>
-          <button class="btn small" :disabled="checking || planning || updating || !mods?.length" @click="checkUpdates">{{ checking ? $t("settings.checking") : $t("settings.checkUpdate") }}</button>
+          <button class="btn small" :disabled="modsBusy || fixing" @click="healthRevision++; loadMods()">{{ $t("common.refresh") }}</button>
+          <button class="btn small" :disabled="checking || planning || updating || fixing || !mods?.length" @click="checkUpdates">{{ checking ? $t("settings.checking") : $t("settings.checkUpdate") }}</button>
           <button class="btn small" @click="openFolder(sub('mods'))">{{ $t("instance.openMods") }}</button>
           <RouterLink :to="{ path: '/resources', query: { version: id } }" class="btn small primary">{{ $t("instance.downloadMods") }}</RouterLink>
         </div>
         <div v-if="version && !version.loader" class="box-body">
           <div class="mod-tip">{{ $t("common.modTip") }}{{ $t("instance.noLoader") }}</div>
         </div>
+        <ModHealthPanel v-else :version-id="id" :blocked="processing" :revision="healthRevision" @busy="fixing = $event" />
         <div v-if="updates" class="box-body updates">
           <template v-if="updates.length">
             <div class="line">
               <b>{{ $t("instance.updatesFound", { n: updates.length }) }}</b>
               <span class="muted small grow">{{ $t("instance.updatesHint") }}</span>
               <button class="btn small" :disabled="planning || updating" @click="updates = null">{{ $t("common.collapse") }}</button>
-              <button class="btn small primary" :disabled="!picked.size || checking || planning || updating || running" :title="running ? $t('instance.quitFirst') : ''" @click="applyUpdates">
+              <button class="btn small primary" :disabled="!picked.size || processing || fixing" :title="running ? $t('instance.quitFirst') : ''" @click="applyUpdates">
                 {{ planning ? $t("settings.checking") : updating ? $t("update.updating") : $t("instance.updateSelected", { n: picked.size }) }}
               </button>
             </div>
@@ -498,8 +532,8 @@ function fullTime(unix: number) {
               </td>
               <td class="num muted">{{ formatBytes(m.size) }}</td>
               <td class="num"><span class="row-actions">
-                <button class="btn small" :disabled="running || planning || updating || checking" :title="running ? $t('instance.quitFirst') : ''" @click="toggleMod(m)">{{ m.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
-                <button class="btn small" :disabled="running || planning || updating || checking" @click="deleteMod(m)">{{ $t("common.delete") }}</button>
+                <button class="btn small" :disabled="processing || fixing" :title="running ? $t('instance.quitFirst') : ''" @click="toggleMod(m)">{{ m.enabled ? $t("resources.disable") : $t("resources.enable") }}</button>
+                <button class="btn small" :disabled="processing || fixing" @click="deleteMod(m)">{{ $t("common.delete") }}</button>
               </span></td>
             </tr>
             <tr v-if="modsBusy && !mods"><td colspan="3" class="muted">{{ $t("instance.readingMods") }}</td></tr>
@@ -524,7 +558,7 @@ function fullTime(unix: number) {
       <ServerList v-else-if="tab === 'servers'" :version-id="id" :game-dir="info.gameDir" :running="running" @message="(ok, text) => (message = { ok, text })" />
 
       <!-- 截图 -->
-      <ScreenshotGallery v-else-if="tab === 'screenshots'" :version-id="id" :game-dir="info.gameDir" @message="(ok, text) => (message = { ok, text })" @open-folder="openFolder" />
+      <ScreenshotGallery v-else-if="tab === 'screenshots'" :key="packs.revision.get(id)" :version-id="id" :game-dir="info.gameDir" @message="(ok, text) => (message = { ok, text })" @open-folder="openFolder" />
 
       <!-- 存档 -->
       <template v-else>

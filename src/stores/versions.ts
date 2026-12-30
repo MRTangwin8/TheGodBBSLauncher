@@ -71,6 +71,7 @@ export const useVersionsStore = defineStore("versions", () => {
       job.report = await task(versionId);
       job.status = job.report.failed.length ? "failed" : "done";
       if (job.report.failed.length) job.error = t("progress.filesFailed", { n: job.report.failed.length, reason: job.report.failed[0].reason });
+      else if (task === api.repairVersion || installedIds.value.has(versionId)) resourcesRevision.value++;
     } catch (e) {
       job.status = "failed";
       job.error = String(e);

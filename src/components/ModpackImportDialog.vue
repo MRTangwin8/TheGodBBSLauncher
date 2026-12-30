@@ -4,12 +4,16 @@ import { useRouter } from "vue-router";
 import { api } from "../api";
 import type { ModpackPreview } from "../api/types";
 import { useVersionsStore } from "../stores/versions";
-import { loaderLabel } from "../utils";
+import { useModpackStore } from "../stores/modpack";
+import { loaderLabel, reservedVersionName } from "../utils";
 import { errText, t } from "../i18n";
 
 const props = defineProps<{ path: string }>();
 const emit = defineEmits<{ close: [] }>();
 const versions = useVersionsStore();
+const modpack = useModpackStore();
+const origin = modpack.downloaded?.path === props.path ? modpack.downloaded.origin : undefined;
+modpack.downloaded = undefined;
 const router = useRouter();
 
 const preview = ref<ModpackPreview | null>(null);
@@ -31,6 +35,7 @@ onMounted(async () => {
 const nameError = computed(() => {
   const n = name.value.trim();
   if (!n) return t("install.nameEmpty");
+  if (reservedVersionName(n)) return t("err.install.reserved", { name: n });
   if (/[\\/:*?"<>|]/.test(n)) return t("install.nameChars", { chars: '\\ / : * ? " < > |' });
   if (versions.installed.some((v) => v.id === n)) return t("install.nameTaken");
   return null;
@@ -43,7 +48,7 @@ async function start() {
   emit("close");
   router.push("/download");
   try {
-    job.resultId = await api.modpackImport(job.versionId, props.path, n);
+    job.resultId = await api.modpackImport(job.versionId, props.path, n, origin);
     job.status = "done";
   } catch (e) {
     job.status = "failed";
@@ -80,7 +85,7 @@ async function start() {
             <dt>{{ $t("modpackImport.files") }}</dt><dd>{{ $t("modpackImport.fileCounts", { download: preview.info.fileCount, bundled: preview.info.overrideCount }) }}</dd>
             <dt v-if="preview.info.minMemoryMb">{{ $t("modpackImport.memory") }}</dt><dd v-if="preview.info.minMemoryMb">{{ $t("modpackImport.minMemory", { mb: preview.info.minMemoryMb }) }}</dd>
           </dl>
-          <div v-for="w in preview.info.warnings" :key="w" class="mod-tip warn">{{ $t("common.modTip") }}{{ w }}</div>
+          <div v-for="w in preview.info.warnings" :key="w" class="mod-tip warn">{{ $t("common.modTip") }}{{ errText(w) }}</div>
           <div class="name-row">
             <label>{{ $t("install.name") }}</label>
             <input v-model="name" class="input" />

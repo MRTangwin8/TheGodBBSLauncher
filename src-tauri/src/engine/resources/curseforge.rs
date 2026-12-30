@@ -276,8 +276,19 @@ pub async fn versions(
         if let Some(lt) = lt {
             params.push(("modLoaderType", lt.to_string()));
         }
-        let resp: Data<Vec<CfFile>> = send(api, &format!("/mods/{project_id}/files"), &params, None).await?;
-        Ok::<_, Error>(resp.data)
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !files.is_empty() { params.push(("index", files.len().to_string())); }
+            let resp: Data<Vec<CfFile>> = send(api, &format!("/mods/{project_id}/files"), &params, None).await?;
+            if !files.is_empty() { params.pop(); }
+            let last = kind != ResourceKind::Modpack || resp.data.len() < 50;
+            // 部分镜像忽略分页参数。
+            if resp.data.first().is_some_and(|f| !seen.insert(f.id)) { break; }
+            files.extend(resp.data);
+            if last { break; }
+        }
+        Ok::<_, Error>(files)
     };
     let lt = if kind == ResourceKind::Mod { loader.map(loader_type) } else { None };
     let mut files = fetch(lt).await?;
@@ -305,11 +316,23 @@ pub async fn titles(api: &ResourceApi, ids: &[String]) -> Result<HashMap<String,
 
 /// 按文件 id 批量查文件
 pub async fn files_by_ids(api: &ResourceApi, file_ids: &[u64]) -> Result<Vec<ResourceVersion>> {
+    Ok(raw_files(api, file_ids).await?.into_iter().map(ResourceVersion::from).collect())
+}
+
+// 已装本体只需核对哈希并读取依赖，即使作者没有开放下载地址也能补前置。
+pub(super) async fn versions_by_hash(api: &ResourceApi, file_ids: &[u64]) -> Result<HashMap<String, ResourceVersion>> {
+    Ok(raw_files(api, file_ids).await?.into_iter().filter_map(|f| {
+        let hash = f.hashes.iter().find(|h| h.algo == 1)?.value.to_ascii_lowercase();
+        Some((hash, f.into()))
+    }).collect())
+}
+
+async fn raw_files(api: &ResourceApi, file_ids: &[u64]) -> Result<Vec<CfFile>> {
     let mut out = Vec::new();
     // 一次请求别太大
     for chunk in file_ids.chunks(500) {
         let resp: Data<Vec<CfFile>> = send(api, "/mods/files", &[], Some(&json!({"fileIds": chunk}))).await?;
-        out.extend(resp.data.into_iter().map(ResourceVersion::from));
+        out.extend(resp.data);
     }
     Ok(out)
 }

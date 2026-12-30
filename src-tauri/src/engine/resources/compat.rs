@@ -134,6 +134,15 @@ pub struct CompatReport {
 
 // ---------- 版本范围 ----------
 
+fn compare_declared(a: &str, b: &str) -> std::cmp::Ordering {
+    // Maven 和 Fabric 都把末尾缺少的数字段视为 0，例如 2 和 2.0.0。
+    if plain_version(a) && plain_version(b) {
+        compare_versions(a.trim_end_matches(".0"), b.trim_end_matches(".0"))
+    } else {
+        compare_versions(a, b)
+    }
+}
+
 /// Maven 版本范围（mods.toml 用）：`[1.20,1.21)`、`[47,)`、`[1.0]`；不带括号的是"推荐版本"，任何版本都行
 pub fn maven_range_matches(range: &str, version: &str) -> bool {
     let range = range.trim();
@@ -152,15 +161,15 @@ pub fn maven_range_matches(range: &str, version: &str) -> bool {
         let (open, close) = (&rest[start..=start], &rest[end..=end]);
         let body = &rest[start + 1..end];
         let ok = match body.split_once(',') {
-            None => compare_versions(version, body.trim()).is_eq(),
+            None => compare_declared(version, body.trim()).is_eq(),
             Some((lo, hi)) => {
                 let (lo, hi) = (lo.trim(), hi.trim());
                 let lo_ok = lo.is_empty() || {
-                    let c = compare_versions(version, lo);
+                    let c = compare_declared(version, lo);
                     if open == "[" { c.is_ge() } else { c.is_gt() }
                 };
                 let hi_ok = hi.is_empty() || {
-                    let c = compare_versions(version, hi);
+                    let c = compare_declared(version, hi);
                     if close == "]" { c.is_le() } else { c.is_lt() }
                 };
                 lo_ok && hi_ok
@@ -184,22 +193,22 @@ fn bump(v: &str, idx: usize) -> String {
     nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")
 }
 
-fn fabric_term_matches(term: &str, version: &str) -> bool {
+pub(super) fn fabric_term_matches(term: &str, version: &str) -> bool {
     let term = term.trim();
     if term.is_empty() || term == "*" {
         return true;
     }
     for op in [">=", "<=", ">", "<", "=", "~", "^"] {
         if let Some(v) = term.strip_prefix(op) {
-            let c = compare_versions(version, v);
+            let c = compare_declared(version, v);
             return match op {
                 ">=" => c.is_ge(),
                 "<=" => c.is_le(),
                 ">" => c.is_gt(),
                 "<" => c.is_lt(),
                 "=" => c.is_eq(),
-                "~" => c.is_ge() && compare_versions(version, &bump(v, 1)).is_lt(),
-                _ => c.is_ge() && compare_versions(version, &bump(v, 0)).is_lt(),
+                "~" => c.is_ge() && compare_declared(version, &bump(v, 1)).is_lt(),
+                _ => c.is_ge() && compare_declared(version, &bump(v, 0)).is_lt(),
             };
         }
     }
@@ -207,7 +216,7 @@ fn fabric_term_matches(term: &str, version: &str) -> bool {
     if let Some(prefix) = term.strip_suffix(".x").or_else(|| term.strip_suffix(".X")).or_else(|| term.strip_suffix(".*")) {
         return version == prefix || version.starts_with(&format!("{prefix}."));
     }
-    compare_versions(version, term).is_eq()
+    compare_declared(version, term).is_eq()
 }
 
 /// Fabric 版本谓词：字符串里空格分隔为"且"，数组为"或"
@@ -220,15 +229,15 @@ pub fn fabric_predicate_matches(pred: &Value, version: &str) -> bool {
 }
 
 /// 只有正式版号才比较；快照（24w44a）、pre/rc 之类跳过，免得误判
-fn plain_version(v: &str) -> bool {
+pub(super) fn plain_version(v: &str) -> bool {
     !v.is_empty() && v.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // ---------- jar 内容 ----------
 
-type Unit = zip::ZipArchive<Cursor<Vec<u8>>>;
+pub(super) type Unit = zip::ZipArchive<Cursor<Vec<u8>>>;
 
-fn read<R: Read + std::io::Seek>(unit: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+pub(super) fn read<R: Read + std::io::Seek>(unit: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     let e = unit.by_name(name).ok()?;
     let limit = if name.ends_with(".jar") { 64 << 20 } else { 4 << 20 };
     if e.size() > limit { return None; }
@@ -238,61 +247,61 @@ fn read<R: Read + std::io::Seek>(unit: &mut zip::ZipArchive<R>, name: &str) -> O
 }
 
 /// 只读 jar 自己声明的模组，不把依赖声明里的 id 算成它提供的模组。
-pub(super) fn mod_ids(path: &Path) -> Vec<String> {
+pub(crate) fn mod_ids(path: &Path) -> Vec<String> {
+    declared_ids(path, true)
+}
+
+pub(crate) fn primary_mod_ids(path: &Path) -> Vec<String> {
+    declared_ids(path, false)
+}
+
+fn declared_ids(path: &Path, aliases: bool) -> Vec<String> {
     let Some(mut jar) = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) else { return vec![] };
     let mut ids = Vec::new();
-    let mut add = |id: Option<&str>| {
-        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
-            ids.push(id.to_ascii_lowercase());
-        }
-    };
-    for name in ["fabric.mod.json", "quilt.mod.json", "mcmod.info"] {
-        let Some(v) = read(&mut jar, name).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-        match name {
-            "fabric.mod.json" => {
-                add(v["id"].as_str());
-                for alias in v["provides"].as_array().into_iter().flatten() {
-                    add(alias.as_str());
-                }
+    for name in super::health::MANIFESTS {
+        if let Some(mods) = super::health::manifest(&mut jar, name) {
+            for m in mods {
+                ids.push(m.id);
+                if aliases && name == "fabric.mod.json" { ids.extend(m.aliases.into_iter().map(|(id, _)| id)); }
             }
-            "quilt.mod.json" => add(v["quilt_loader"]["id"].as_str()),
-            _ => {
-                add(v["modid"].as_str());
-                for m in v.as_array().or_else(|| v["modList"].as_array()).into_iter().flatten() {
-                    add(m["modid"].as_str());
-                }
-            }
-        }
-    }
-    for name in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-        let Some(t) = read(&mut jar, name).and_then(|b| String::from_utf8(b).ok()).and_then(|s| s.parse::<toml::Table>().ok()) else { continue };
-        for m in t.get("mods").and_then(|v| v.as_array()).into_iter().flatten() {
-            add(m.get("modId").and_then(|v| v.as_str()));
         }
     }
     ids
 }
 
-/// 外层 jar + Jar-in-Jar 里嵌套的 jar（NeoForge: META-INF/jarjar，Fabric: META-INF/jars）
-fn units(bytes: Vec<u8>, depth: usize, out: &mut Vec<Unit>, remaining: &mut usize) {
-    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return };
-    if zip.len() > 65536 { return; }
-    if depth < 2 {
-        let nested: Vec<String> = zip
-            .file_names()
-            .filter(|n| (n.starts_with("META-INF/jarjar/") || n.starts_with("META-INF/jars/")) && n.ends_with(".jar"))
-            .map(str::to_string)
-            .collect();
-        for n in nested {
-            if out.len() >= 128 || *remaining == 0 { break; }
-            if let Some(b) = read(&mut zip, &n) {
-                if b.len() > *remaining { break; }
-                *remaining -= b.len();
-                units(b, depth + 1, out, remaining);
-            }
+// 体检只需中央目录和清单，顶层 jar 不必整份读进内存。第二项是没能读的内嵌 jar 的名字。
+#[derive(Clone, Copy)]
+pub(super) enum Scan<'a> { Health(super::health::Platform), Compat(&'a GameEnv) }
+
+pub(super) fn nested_units<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, scan: Scan<'_>) -> (Vec<Unit>, Vec<String>) {
+    let (mut out, mut skipped) = (Vec::new(), Vec::new());
+    let depth = match scan { Scan::Health(_) => 4, Scan::Compat(_) => 2 };
+    units(zip, depth, scan, &mut out, &mut (128 << 20), &mut skipped);
+    (out, skipped)
+}
+
+fn units<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, depth: usize, scan: Scan<'_>, out: &mut Vec<Unit>, remaining: &mut u64, skipped: &mut Vec<String>) {
+    let mut nested: Vec<_> = zip.file_names()
+        .filter(|n| (n.starts_with("META-INF/jarjar/") || n.starts_with("META-INF/jars/")) && n.ends_with(".jar"))
+        .map(str::to_string).collect();
+    if let Scan::Health(loader) = scan { nested.extend(super::health::declared_jars(zip, loader)); }
+    nested.sort_unstable();
+    nested.dedup();
+    for n in nested {
+        let child = (|| {
+            if depth == 0 || out.len() >= 128 || zip.by_name(&n).ok()?.size() > *remaining { return None; }
+            let bytes = read(zip, &n)?;
+            *remaining = remaining.checked_sub(bytes.len() as u64)?;
+            zip::ZipArchive::new(Cursor::new(bytes)).ok().filter(|c| c.len() <= 65536)
+        })();
+        let Some(mut child) = child else { skipped.push(n); continue };
+        // 加载器跳过整个内嵌单元时，里面的子包和 Mixin 也不会生效。
+        if let Scan::Compat(env) = scan {
+            if !super::health::nested_compatible(&mut child, env) { continue; }
         }
+        units(&mut child, depth - 1, scan, out, remaining, skipped);
+        out.push(child);
     }
-    out.push(zip);
 }
 
 #[derive(Default)]
@@ -303,13 +312,17 @@ struct Platforms {
     quilt: bool,
 }
 
+fn forge_manifest(unit: &Unit, env: &GameEnv) -> Option<&'static str> {
+    match env.loader {
+        Some(LoaderKind::NeoForge) if neo_requires_own_manifest(&env.mc) || unit.index_for_name("META-INF/neoforge.mods.toml").is_some() => Some("META-INF/neoforge.mods.toml"),
+        Some(LoaderKind::NeoForge | LoaderKind::Forge) => Some("META-INF/mods.toml"),
+        _ => None,
+    }
+}
+
 fn mixin_configs(unit: &mut Unit, env: &GameEnv) -> Vec<String> {
     let mut out = Vec::new();
-    let toml_name = match env.loader {
-        Some(LoaderKind::NeoForge) if unit.by_name("META-INF/neoforge.mods.toml").is_ok() => Some("META-INF/neoforge.mods.toml"),
-        Some(LoaderKind::NeoForge) | Some(LoaderKind::Forge) => Some("META-INF/mods.toml"),
-        _ => None,
-    };
+    let toml_name = forge_manifest(unit, env);
     if let Some(t) = toml_name.and_then(|n| read(unit, n)).and_then(|b| String::from_utf8(b).ok()).and_then(|s| s.parse::<toml::Table>().ok()) {
         for m in t.get("mixins").and_then(|v| v.as_array()).into_iter().flatten() {
             // 依赖其它模组才启用的配置不检查
@@ -448,14 +461,23 @@ fn check_mixins(unit: &mut Unit, env: &GameEnv, runtime: &RuntimeJar, out: &mut 
     }
 }
 
+pub(super) fn neo_requires_own_manifest(mc: &str) -> bool {
+    if mc.contains('w') { return crate::engine::launch::since(mc, 21, (24, 14)); }
+    compare_versions(mc.split('-').next().unwrap_or(mc), "1.20.5").is_ge()
+}
+
 /// 检查一个模组 jar 能否在 `env` 里运行
 pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> CompatReport {
     let Ok(bytes) = std::fs::read(path) else {
         return CompatReport { status: CompatStatus::Unknown, problems: vec![], notes: vec!["无法读取文件".into()] };
     };
     let mut list = Vec::new();
-    let mut nested_budget = 128 << 20;
-    units(bytes, 0, &mut list, &mut nested_budget);
+    if let Ok(mut jar) = zip::ZipArchive::new(Cursor::new(bytes)) {
+        if jar.len() <= 65536 {
+            list = nested_units(&mut jar, Scan::Compat(env)).0;
+            list.push(jar);
+        }
+    }
 
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -470,8 +492,7 @@ pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> Co
         plat.quilt |= has(unit, "quilt.mod.json");
 
         // 依赖声明里的游戏 / 加载器版本范围
-        if matches!(env.loader, Some(LoaderKind::NeoForge) | Some(LoaderKind::Forge)) {
-            let name = if env.loader == Some(LoaderKind::NeoForge) && has(unit, "META-INF/neoforge.mods.toml") { "META-INF/neoforge.mods.toml" } else { "META-INF/mods.toml" };
+        if let Some(name) = forge_manifest(unit, env) {
             let loader_id = if env.loader == Some(LoaderKind::NeoForge) { "neoforge" } else { "forge" };
             if let Some(t) = read(unit, name).and_then(|b| String::from_utf8(b).ok()).and_then(|s| s.parse::<toml::Table>().ok()) {
                 for deps in t.get("dependencies").and_then(|d| d.as_table()).into_iter().flat_map(|d| d.values()) {
@@ -519,8 +540,7 @@ pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> Co
     // 平台
     let platform_problem = match env.loader {
         Some(LoaderKind::NeoForge) if !plat.neoforge => {
-            let new_neo = compare_versions(&env.mc, "1.20.5").is_ge();
-            if plat.forge && new_neo {
+            if plat.forge && neo_requires_own_manifest(&env.mc) {
                 Some("这是 Forge 模组，NeoForge 1.20.5 起不再兼容 Forge 模组")
             } else if !plat.forge && (plat.fabric || plat.quilt) {
                 Some("这是 Fabric 模组，NeoForge 不能加载")
@@ -592,7 +612,7 @@ pub fn check_jar(path: &Path, env: &GameEnv, runtime: Option<&RuntimeJar>) -> Co
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::resources::classfile::tests::ClassBuilder;
     use std::io::Write;
@@ -627,7 +647,7 @@ mod tests {
         assert!(fabric_predicate_matches(&p("*"), "26.3"));
     }
 
-    fn zip_bytes(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    pub(in crate::engine::resources) fn zip_bytes(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data) in files {
             w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
@@ -688,6 +708,28 @@ mod tests {
 
     fn env() -> GameEnv {
         GameEnv { mc: "26.3".into(), loader: Some(LoaderKind::NeoForge), loader_version: Some("26.3.0.97".into()), runtime_jar: None }
+    }
+
+    #[test]
+    fn skipped_nested_mixins() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let jar = neoforge_mod(dir.path(), "gone()V", None, 1, false, "*");
+        let mut unit = zip::ZipArchive::new(std::fs::File::open(&jar).unwrap()).unwrap();
+        for loader in [LoaderKind::Fabric, LoaderKind::Quilt] {
+            let env = GameEnv { loader: Some(loader), loader_version: Some("0.16".into()), ..env() };
+            for (range, expected) in [(">=1", CompatStatus::Ok), ("*", CompatStatus::Problem)] {
+                let meta = format!(r#"{{"id":"inner","depends":{{"fabricloader":"{range}"}},"mixins":["test.mixins.json"]}}"#);
+                let class = "me/test/mixin/LevelExtractorMixin.class";
+                let inner = zip_bytes(vec![("fabric.mod.json", meta.into_bytes()), ("test.mixins.json", read(&mut unit, "test.mixins.json").unwrap()), (class, read(&mut unit, class).unwrap())]);
+                let path = dir.path().join("outer.jar");
+                std::fs::write(&path, zip_bytes(vec![("fabric.mod.json", br#"{"id":"outer"}"#.to_vec()), ("META-INF/jars/inner.jar", inner.clone())])).unwrap();
+                assert_eq!(check_jar(&path, &env, Some(&rt)).status, expected);
+                let parent = zip_bytes(vec![("fabric.mod.json", br#"{"id":"parent","depends":{"minecraft":"<1.10"}}"#.to_vec()), ("META-INF/jars/inner.jar", inner)]);
+                std::fs::write(&path, zip_bytes(vec![("fabric.mod.json", br#"{"id":"outer"}"#.to_vec()), ("META-INF/jars/parent.jar", parent)])).unwrap();
+                assert_eq!(check_jar(&path, &env, Some(&rt)).status, CompatStatus::Ok);
+            }
+        }
     }
 
     #[test]

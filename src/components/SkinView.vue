@@ -81,7 +81,7 @@ function draw(img: HTMLImageElement) {
 
 function load() {
   const img = new Image();
-  img.onload = () => draw(img);
+  img.onload = () => { if (img.src === props.src) draw(img); };
   img.src = props.src;
 }
 

@@ -41,6 +41,7 @@ async function download(v: ResourceVersion) {
   try {
     const path = await api.modpackDownload(jobId, v);
     versions.dismiss(jobId);
+    modpack.downloaded = { path, origin: { source: v.source, projectId: v.projectId, versionId: v.id } };
     modpack.importPath = path;
   } catch (e) {
     job.status = "failed";

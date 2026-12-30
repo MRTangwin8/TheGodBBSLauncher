@@ -34,12 +34,18 @@ pub struct InstanceConfig {
     pub last_played: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModpackOrigin {
     pub format: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub source: Option<crate::engine::resources::ResourceSource>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<String>,
 }
 
 pub fn load(game: &GameDir, id: &str) -> InstanceConfig {
@@ -170,7 +176,8 @@ mod tests {
         cfg.apply(InstanceSettings { java_path: Some(PathBuf::new()), ..Default::default() }).unwrap();
         assert_eq!(cfg.java_path, None, "空路径当作跟随全局");
 
-        let mut pack = InstanceConfig { isolated: true, modpack: Some(ModpackOrigin { format: "modrinth".into(), name: "p".into(), version: "1".into() }), ..Default::default() };
+        let mut pack: InstanceConfig = serde_json::from_str(r#"{"isolated":true,"modpack":{"format":"modrinth","name":"p","version":"1"}}"#).unwrap();
+        assert_eq!(pack.modpack.as_ref().unwrap().source, None);
         pack.apply(InstanceSettings::default()).unwrap();
         assert!(pack.isolated, "整合包实例关不掉隔离");
     }

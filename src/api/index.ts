@@ -24,6 +24,9 @@ import type {
   MigrateProgress,
   MigrateReport,
   ModpackPreview,
+  ModpackReport,
+  ModpackUpdates,
+  PackPlatform,
   GameExit,
   GameLog,
   InstalledVersion,
@@ -56,6 +59,11 @@ import type {
   MpState,
   MpStatus,
   OptiFineVersion,
+  ModHealth,
+  ModFixPlan,
+  OptionsSource,
+  OptionsCopied,
+  SkinPreview,
 } from "./types";
 import { mock } from "./mock";
 import { minecraftLang } from "../game-lang";
@@ -69,6 +77,11 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 function on<T>(event: string, cb: (payload: T) => void): Promise<UnlistenFn> {
+  if (!inTauri && event === "game-exit") {
+    const handler = (e: Event) => cb((e as CustomEvent<T>).detail);
+    window.addEventListener("mock-game-exit", handler);
+    return Promise.resolve(() => window.removeEventListener("mock-game-exit", handler));
+  }
   if (!inTauri) return Promise.resolve(() => {});
   return listen<T>(event, (e) => cb(e.payload));
 }
@@ -103,6 +116,9 @@ export const api = {
   accountSkin: (id: string) => call<Skin | null>("account_skin", { id }),
   removeAccount: (id: string) => call<void>("remove_account", { id }),
   selectAccount: (id: string) => call<void>("select_account", { id }),
+  skinFilePreview: (path: string) => call<SkinPreview>("skin_file_preview", { path }),
+  accountSkinUpload: (id: string, path: string, slim: boolean, sha1: string) => call<Skin>("account_skin_upload", { id, path, slim, sha1 }),
+  accountSkinReset: (id: string) => call<Skin | null>("account_skin_reset", { id }),
 
   listLoaderVersions: (kind: LoaderKind, mcVersion: string) => call<LoaderVersion[]>("list_loader_versions", { kind, mcVersion }),
   installLoader: (jobId: string, mcVersion: string, kind: LoaderKind, loaderId: string, name: string | null) =>
@@ -131,14 +147,21 @@ export const api = {
   localResourceDelete: (versionId: string, kind: ResourceKind, filename: string) =>
     call<void>("local_resource_delete", { versionId, kind, filename }),
   localCompat: (versionId: string) => call<LocalCompat[]>("local_compat", { versionId }),
+  modHealth: (versionId: string) => call<ModHealth>("mod_health", { versionId }),
+  modFixPlan: (jobId: string, versionId: string, filenames: string[]) => call<ModFixPlan>("mod_fix_plan", { jobId, versionId, filenames }),
 
   modpackPreview: (path: string) => call<ModpackPreview>("modpack_preview", { path }),
-  modpackImport: (jobId: string, path: string, name: string) => call<string>("modpack_import", { jobId, path, name }),
+  modpackImport: (jobId: string, path: string, name: string, origin?: PackPlatform) => call<string>("modpack_import", { jobId, path, name, origin }),
   modpackVersions: (source: ResourceSource, projectId: string) => call<ResourceVersion[]>("modpack_versions", { source, projectId }),
   modpackDownload: (jobId: string, version: ResourceVersion) => call<string>("modpack_download", { jobId, version }),
   exportCandidates: (versionId: string) => call<ExportEntry[]>("export_candidates", { versionId }),
   modpackExport: (jobId: string, versionId: string, options: ExportOptions, outPath: string) =>
     call<ExportSummary>("modpack_export", { jobId, versionId, options, outPath }),
+  modpackUpdates: (versionId: string) => call<ModpackUpdates>("modpack_updates", { versionId }),
+  modpackLink: (jobId: string, versionId: string, version?: ResourceVersion, path?: string) =>
+    call<void>("modpack_link", { jobId, versionId, source: version?.source, projectId: version?.projectId, version, path }),
+  modpackUpdate: (jobId: string, versionId: string, version?: ResourceVersion, path?: string) =>
+    call<ModpackReport>("modpack_update", { jobId, versionId, version, path }),
 
   analyzeLogText: (text: string) => call<CrashAnalysis>("analyze_log_text", { text }),
   crashRulesInfo: () => call<RulesInfo>("crash_rules_info"),
@@ -176,6 +199,8 @@ export const api = {
   screenshotOpen: (versionId: string, name: string) => call<void>("screenshot_open", { versionId, name }),
   screenshotReveal: (versionId: string, name: string) => call<void>("screenshot_reveal", { versionId, name }),
   screenshotDelete: (versionId: string, name: string) => call<void>("screenshot_delete", { versionId, name }),
+  optionsSources: (versionId: string) => call<OptionsSource[]>("options_sources", { versionId }),
+  copyOptions: (versionId: string, fromId: string, common: boolean) => call<OptionsCopied>("copy_options", { versionId, fromId, common, gameLanguage: minecraftLang(locale.value, navigator.languages ?? []) }),
   quickRunProgram: (path: string) => call<void>("quick_run_program", { path }),
   killGame: (runId: string) => call<void>("kill_game", { runId }),
   /** 取消下载 / 安装 / 导入 / 启动准备；jobId 就是进度浮窗里的任务 id */

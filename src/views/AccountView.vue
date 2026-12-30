@@ -3,14 +3,16 @@ import { ask } from "../utils";
 import { computed, onMounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, inTauri } from "../api";
-import type { DeviceCode } from "../api/types";
+import type { Account, DeviceCode } from "../api/types";
 import { kindLabel, useAccountsStore } from "../stores/accounts";
 import UserCard from "../components/UserCard.vue";
 import AccountAvatar from "../components/AccountAvatar.vue";
+import SkinDialog from "../components/SkinDialog.vue";
 import { isStore, storeBlocks } from "../edition";
 import { errText, t } from "../i18n";
 
 const store = useAccountsStore();
+const skinAccount = ref<Account | null>(null);
 onMounted(() => store.load());
 
 type Mode = "microsoft" | "offline" | "yggdrasil";
@@ -174,6 +176,7 @@ const tabs = computed(() =>
                 <div v-else class="muted small">{{ a.serverName ?? (a.kind === "microsoft" ? $t("account.msAccount") : $t("account.offlineOnly")) }}</div>
               </td>
               <td class="num">
+                <button v-if="a.kind === 'microsoft'" class="btn small" @click.stop="skinAccount = a">{{ $t("skin.change") }}</button>
                 <a v-if="a.kind === 'offline' && renamingId !== a.id" class="del" @click.stop="startRename(a.id, a.name)">{{ $t("account.rename") }}</a>
                 <a class="del" @click.stop="remove(a.id, a.name)">{{ $t("common.delete") }}</a>
               </td>
@@ -240,6 +243,7 @@ const tabs = computed(() =>
       </div>
     </div>
     <UserCard />
+    <SkinDialog v-if="skinAccount" :account="skinAccount" @close="skinAccount = null" />
   </div>
 </template>
 

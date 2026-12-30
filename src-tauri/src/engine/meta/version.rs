@@ -437,6 +437,7 @@ impl VersionJson {
 
     /// 从 `versions/<id>/<id>.json` 读取并沿 inheritsFrom 链合并成完整版本。
     pub async fn resolve(versions_dir: &Path, id: &str) -> Result<VersionJson> {
+        let mut visited = HashSet::new();
         let mut chain = Vec::new();
         let mut next = Some(id.to_string());
         while let Some(cur) = next {
@@ -444,8 +445,8 @@ impl VersionJson {
             if !crate::engine::safepath::name_ok(&cur) {
                 return Err(Error::Other(format!("版本名「{cur}」不合法")));
             }
-            if chain.iter().any(|v: &VersionJson| v.id == cur) {
-                return Err(Error::Other(format!("版本 {cur} 的 inheritsFrom 出现循环")));
+            if !visited.insert(crate::engine::modpack::update::fold(&cur)) {
+                return Err(Error::coded("install.cycle", &[("id", &cur)], format!("版本 {cur} 的 inheritsFrom 出现循环")));
             }
             let path = versions_dir.join(&cur).join(format!("{cur}.json"));
             let text = tokio::fs::read_to_string(&path)
@@ -464,7 +465,7 @@ impl VersionJson {
 }
 
 /// 像不像 Mojang 的版本号：1.21.1、26.3、1.20-pre1、26.4-snapshot-7、24w44a、b1.7.3、a1.2.6……
-fn looks_like_mc(id: &str) -> bool {
+pub(crate) fn looks_like_mc(id: &str) -> bool {
     let core = id.trim_start_matches(['a', 'b', 'c']);
     core.starts_with(|c: char| c.is_ascii_digit())
         && core.contains(['.', 'w'])
@@ -527,6 +528,16 @@ pub struct AssetObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cycle_uses_directory_not_json_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Pack");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Pack.json"), r#"{"id":"other","inheritsFrom":"Pack"}"#).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), VersionJson::resolve(tmp.path(), "Pack")).await.unwrap();
+        assert!(matches!(result, Err(Error::Coded { key: "install.cycle", .. })));
+    }
 
     #[test]
     fn mc_version_of_renamed_vanilla_comes_from_the_jar() {

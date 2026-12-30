@@ -16,6 +16,19 @@ use crate::engine::{Error, Result};
 
 pub const LAUNCHER_NAME: &str = "GodBBSLauncher";
 
+// 加载器的发布时间不代表游戏版本；快照和正式版各自有切换点。
+pub(crate) fn since(mc: &str, minor: u32, snapshot: (u32, u32)) -> bool {
+    let mc = mc.trim();
+    if let Some((year, week)) = mc.split_once('w') {
+        if let (Ok(y), Some(w)) = (year.parse::<u32>(), week.get(..2).and_then(|s| s.parse::<u32>().ok())) {
+            return (y, w) >= snapshot;
+        }
+    }
+    let mut parts = mc.split(['.', '-']);
+    let mut next = || parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (next(), next()) >= (1, minor)
+}
+
 /// authlib-injector 参数
 #[derive(Debug, Clone)]
 pub struct Agent {

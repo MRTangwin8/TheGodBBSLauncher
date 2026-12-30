@@ -7,10 +7,14 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
+use super::modpack::ImportReservation;
 use super::AppState;
 use crate::engine::install::GameDir;
 use crate::engine::instance::{self, InstanceSettings, ModpackOrigin};
 use crate::engine::launch::server::parse_server;
+use crate::engine::launch::options::keys;
+use crate::engine::loader::{self, LoaderKind};
+use crate::engine::meta::{version::{base_minecraft_version, looks_like_mc}, VersionJson};
 use crate::engine::saves::{self, Backup, World};
 use crate::engine::screenshots::{self, Screenshot};
 use crate::engine::servers::{self, SavedServer, ServerStatus};
@@ -21,6 +25,7 @@ use crate::engine::{Error, Result};
 pub struct InstanceInfo {
     pub settings: InstanceSettings,
     pub modpack: Option<ModpackOrigin>,
+    pub modpack_baseline: bool,
     /// 这个版本运行时用的游戏目录（存档、模组都在这里）
     pub game_dir: String,
     /// 全局设置里开了版本隔离：那这里的「隔离」开关不起作用
@@ -46,6 +51,7 @@ fn info(game: &GameDir, version_id: &str, global_isolate: bool) -> InstanceInfo 
     InstanceInfo {
         settings: cfg.settings(),
         modpack: cfg.modpack.clone(),
+        modpack_baseline: cfg.modpack.is_some() && crate::engine::modpack::update::Baseline::load(&game.versions().join(version_id)).is_ok(),
         game_dir: instance::game_dir(game, version_id, global_isolate).display().to_string(),
         global_isolate,
         play_time_secs: cfg.play_time_secs,
@@ -62,6 +68,8 @@ pub async fn instance_info(state: State<'_, AppState>, version_id: String) -> Re
 #[tauri::command]
 pub async fn instance_save(state: State<'_, AppState>, version_id: String, settings: InstanceSettings) -> Result<InstanceInfo> {
     state.ensure_not_migrating()?;
+    let installing = state.installing.lock().await;
+    ImportReservation::check(&installing, &version_id, false)?;
     let (game, _, global) = locate(&state, &version_id).await?;
     let mut cfg = instance::load(&game, &version_id);
     cfg.apply(settings)?;
@@ -84,6 +92,7 @@ pub async fn world_backups(state: State<'_, AppState>, version_id: String) -> Re
 #[tauri::command]
 pub async fn world_backup(state: State<'_, AppState>, version_id: String, world: String) -> Result<Backup> {
     let _task = state.begin_task()?;
+    ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
     // 游戏开着时区块写了一半，备份出来可能是坏档
     let guard = state.maintain(&dir, world_busy()).await?;
@@ -101,6 +110,7 @@ fn world_busy() -> Error {
 #[tauri::command]
 pub async fn world_restore(state: State<'_, AppState>, version_id: String, file: String) -> Result<Option<Backup>> {
     let _task = state.begin_task()?;
+    ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
     let guard = state.maintain(&dir, world_busy()).await?;
     blocking(move || {
@@ -112,6 +122,7 @@ pub async fn world_restore(state: State<'_, AppState>, version_id: String, file:
 #[tauri::command]
 pub async fn world_backup_delete(state: State<'_, AppState>, version_id: String, file: String) -> Result<()> {
     state.ensure_not_migrating()?;
+    ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
     let _guard = state.maintain(&dir, world_busy()).await?;
     saves::delete_backup(&dir, &file)
@@ -137,6 +148,7 @@ pub async fn server_list(state: State<'_, AppState>, version_id: String) -> Resu
 /// 改列表前先确认游戏没开：游戏退出时会把它内存里的列表写回 servers.dat，改了也会被盖掉
 async fn editable(state: &AppState, version_id: &str) -> Result<(PathBuf, super::DirectoryGuard)> {
     state.ensure_not_migrating()?;
+    ImportReservation::check_write(version_id)?;
     let (_, dir, _) = locate(state, version_id).await?;
     let guard = state.maintain(&dir, Error::coded("serversBusy", &[], "游戏正在启动或运行，请先退出游戏再改服务器列表，以免改动被覆盖")).await?;
     Ok((servers_file(&dir), guard))
@@ -229,9 +241,92 @@ pub async fn screenshot_reveal(app: AppHandle, state: State<'_, AppState>, versi
 
 #[tauri::command]
 pub async fn screenshot_delete(state: State<'_, AppState>, version_id: String, name: String) -> Result<()> {
+    delete_screenshot(&state, &version_id, &name).await
+}
+
+async fn delete_screenshot(state: &AppState, id: &str, name: &str) -> Result<()> {
     state.ensure_not_migrating()?;
-    let (_, dir, _) = locate(&state, &version_id).await?;
-    screenshots::delete(&dir, &name)
+    ImportReservation::check_write(id)?;
+    let (game, _, global) = locate(state, id).await?;
+    let (dir, _guard) = state.writing_instance(&game, id, global)?;
+    screenshots::delete(&dir, name)
+}
+
+#[tokio::test]
+async fn building_allows_reads_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = super::tests::test_state(tmp.path());
+    state.settings.write().await.game_dir = tmp.path().into();
+    let id = "EditingPack";
+    std::fs::create_dir_all(tmp.path().join("versions").join(id)).unwrap();
+    let _name = super::modpack::ImportReservation::building(&state, id).await.unwrap();
+    assert!(locate(&state, id).await.is_ok());
+    assert!(matches!(editable(&state, id).await, Err(Error::Coded { key: "install.busy", .. })));
+    assert!(matches!(delete_screenshot(&state, id, "a.png").await, Err(Error::Coded { key: "install.busy", .. })));
+}
+
+#[tokio::test]
+async fn screenshot_delete_respects_exchange() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = super::tests::test_state(tmp.path());
+    state.settings.write().await.game_dir = tmp.path().into();
+    let dir = tmp.path().join("versions/PhotoPack");
+    std::fs::create_dir_all(dir.join("screenshots")).unwrap();
+    std::fs::write(dir.join("godbbs.json"), r#"{"isolated":true}"#).unwrap();
+    let file = dir.join("screenshots/a.png");
+    std::fs::write(&file, b"image").unwrap();
+    let guard = state.maintain(&dir, world_busy()).await.unwrap().exclusive(world_busy()).unwrap();
+    assert!(delete_screenshot(&state, "PhotoPack", "a.png").await.is_err());
+    assert!(file.exists());
+    drop(guard);
+    delete_screenshot(&state, "PhotoPack", "a.png").await.unwrap();
+}
+
+#[tauri::command]
+pub async fn options_sources(state: State<'_, AppState>, version_id: String) -> Result<Vec<keys::Source>> {
+    let (game, dir, global) = locate(&state, &version_id).await?;
+    let list = crate::engine::install::list_installed(&game).await?;
+    blocking(move || keys::sources(&dir, list.into_iter().map(|v| {
+        let source = instance::game_dir(&game, &v.id, global);
+        (v.id, source)
+    }))).await
+}
+
+// 其他启动器建的版本可能改过名。资源索引名到 1.18 都跟着游戏版本走（1.12.2 是 1.12），只分新旧格式够用。
+fn known_mc(mc: String, version: &VersionJson) -> String {
+    if looks_like_mc(&mc) { return mc; }
+    [&version.jar, &version.assets].into_iter().flatten().find(|id| looks_like_mc(id)).cloned().unwrap_or(mc)
+}
+
+#[test]
+fn renamed_versions_fall_back_to_jar_then_assets() {
+    let mc = |json: &str| known_mc("MyPack".into(), &serde_json::from_str(json).unwrap());
+    let base = r#""id":"MyPack","mainClass":"m","libraries":[]"#;
+    assert_eq!(mc(&format!(r#"{{{base},"jar":"1.21.1","assets":"17"}}"#)), "1.21.1");
+    assert_eq!(mc(&format!(r#"{{{base},"jar":"MyPack","assets":"1.12"}}"#)), "1.12");
+    assert_eq!(mc(&format!(r#"{{{base},"assets":"17"}}"#)), "MyPack");
+}
+
+#[tauri::command]
+pub async fn copy_options(state: State<'_, AppState>, version_id: String, from_id: String, common: bool, game_language: String) -> Result<keys::Copied> {
+    state.ensure_not_migrating()?;
+    let _task = state.begin_task()?;
+    ImportReservation::check_write(&version_id)?;
+    let (game, dir, global) = locate(&state, &version_id).await?;
+    let guard = state.maintain(&dir, Error::coded("optionsBusy", &[], "游戏正在启动或运行，请退出游戏后再复制按键设置")).await?;
+    if !crate::engine::safepath::name_ok(&from_id) || !game.version_json(&from_id).is_file() {
+        return Err(Error::VersionNotFound(from_id));
+    }
+    let from = instance::game_dir(&game, &from_id, global);
+    let version = VersionJson::resolve(&game.versions(), &version_id).await?;
+    let mc = known_mc(base_minecraft_version(&game.versions(), &version_id).await?, &version);
+    let forge = matches!(loader::detect(&version), Some(LoaderKind::Forge | LoaderKind::NeoForge));
+    let mut jar = game.version_jar(&version_id);
+    if !jar.is_file() && crate::engine::safepath::name_ok(version.jar_id()) { jar = game.version_jar(version.jar_id()); }
+    blocking(move || {
+        let _guard = guard;
+        keys::copy(&from, &dir, &mc, &jar, forge, common, &game_language)
+    }).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {

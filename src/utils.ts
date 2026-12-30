@@ -33,6 +33,10 @@ export function kindLabel(kind?: string | null): string {
   return ["release", "snapshot", "old_beta", "old_alpha"].includes(kind) ? t(`versionKind.${kind}`) : kind;
 }
 
+export function reservedVersionName(name: string): boolean {
+  return /^(?:godbbs$|\.modpack-)/i.test(name);
+}
+
 /** 和后端 default_version_name 保持一致：<MC>-<加载器>-<加载器版本> */
 export function defaultVersionName(mc: string, kind: string, loaderId: string): string {
   let short = loaderId.startsWith(`${mc}-`) ? loaderId.slice(mc.length + 1) : loaderId;

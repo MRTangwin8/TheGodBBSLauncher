@@ -37,7 +37,7 @@ const percent = computed(() => {
 const sameAsCurrent = computed(() => norm(target.value) === norm(source.value));
 const hasOld = computed(() => !!mine.value?.exists && !mine.value.empty);
 const blocked = computed(() => {
-  if (game.running.length) return t("gameDir.gameRunning");
+  if (game.launching || game.running.length) return t("gameDir.gameRunning");
   if (!target.value.trim()) return t("gameDir.pickTarget");
   if (sameAsCurrent.value) return t("gameDir.same");
   return "";

@@ -1,6 +1,6 @@
 //! 并发下载器：限并发、断点续传、SHA1 校验、失败重试、镜像回退。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -49,6 +49,9 @@ pub struct DownloadReport {
     pub downloaded: usize,
     pub skipped: usize,
     pub failed: Vec<FailedFile>,
+    // 只有本次下载的内容才可以补记作者哈希，不能把玩家手动放入的文件当作原件。
+    #[serde(skip)]
+    pub(crate) unhashed_downloads: HashMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,7 +71,7 @@ struct Counters {
 }
 
 enum Outcome {
-    Downloaded,
+    Downloaded([u8; 20]),
     Skipped,
 }
 
@@ -160,7 +163,7 @@ impl Downloader {
                             counters.skipped.fetch_add(1, Ordering::Relaxed);
                             counters.finished.fetch_add(1, Ordering::Relaxed);
                         }
-                        Ok(Outcome::Downloaded) => {
+                        Ok(Outcome::Downloaded(_)) => {
                             counters.finished.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(_) => {
@@ -181,7 +184,10 @@ impl Downloader {
         let mut report = DownloadReport { total: total_files, ..Default::default() };
         for (task, r) in results {
             match r {
-                Ok(Outcome::Downloaded) => report.downloaded += 1,
+                Ok(Outcome::Downloaded(hash)) => {
+                    report.downloaded += 1;
+                    if task.sha1.is_none() { report.unhashed_downloads.insert(task.path, hex::encode(hash)); }
+                }
                 Ok(Outcome::Skipped) => report.skipped += 1,
                 Err(e) => report.failed.push(FailedFile {
                     path: task.path.display().to_string(),
@@ -208,7 +214,7 @@ impl Downloader {
             for url in &urls {
                 let mut counted = 0u64;
                 match self.fetch(url, task, counters, &mut counted).await {
-                    Ok(()) => return Ok(Outcome::Downloaded),
+                    Ok(hash) => return Ok(Outcome::Downloaded(hash)),
                     Err(e) => {
                         // 失败那次计入的字节退回去，下次续传会重新计入
                         counters.bytes.fetch_sub(counted, Ordering::Relaxed);
@@ -220,7 +226,7 @@ impl Downloader {
         Err(last_err.unwrap_or_else(|| Error::Other("没有可用的下载地址".into())))
     }
 
-    async fn fetch(&self, url: &str, task: &DownloadTask, counters: &Counters, counted: &mut u64) -> Result<()> {
+    async fn fetch(&self, url: &str, task: &DownloadTask, counters: &Counters, counted: &mut u64) -> Result<[u8; 20]> {
         if let Some(parent) = task.path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -285,8 +291,9 @@ impl Downloader {
         file.flush().await?;
         drop(file);
 
+        let hash = hasher.finalize();
         if let Some(expected) = &task.sha1 {
-            let actual = hex::encode(hasher.finalize());
+            let actual = hex::encode(hash);
             if !actual.eq_ignore_ascii_case(expected) {
                 let _ = fs::remove_file(&part).await;
                 return Err(Error::HashMismatch {
@@ -304,7 +311,7 @@ impl Downloader {
             }
         }
         fs::rename(&part, &task.path).await?;
-        Ok(())
+        Ok(hash.into())
     }
 
     async fn response(&self, url: &str, offset: u64) -> Result<reqwest::Response> {

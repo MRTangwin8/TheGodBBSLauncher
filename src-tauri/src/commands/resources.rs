@@ -14,6 +14,7 @@ use crate::engine::resources::local::{self, LocalResource, UpdateCheck};
 use crate::engine::resources::compat::{check_jar, CompatReport, GameEnv, RuntimeJar};
 use crate::engine::resources::resolve::{self, Checker, InstallPlan, Target};
 use crate::engine::resources::dropin::{self, Dropped, Selection};
+use crate::engine::resources::health;
 use crate::engine::resources::{ResourceApi, ResourceKind, ResourceSource, ResourceVersion, SearchPage, SearchQuery};
 use crate::engine::http::{within, SEARCH_TIMEOUT};
 use crate::engine::{Error, Result};
@@ -27,10 +28,24 @@ async fn api(state: &AppState) -> ResourceApi {
 async fn target(state: &AppState, version_id: &str, kind: ResourceKind) -> Result<Target> {
     let settings = state.settings.read().await.clone();
     let game = GameDir::new(settings.game_dir.clone());
+    if !crate::engine::safepath::name_ok(version_id) { return Err(Error::VersionNotFound(version_id.into())); }
+    let root = crate::engine::instance::game_dir(&game, version_id, settings.isolate_versions);
+    resolve_target(&game, version_id, kind, root).await
+}
+
+async fn resolve_target(game: &GameDir, version_id: &str, kind: ResourceKind, root: std::path::PathBuf) -> Result<Target> {
     let merged = VersionJson::resolve(&game.versions(), version_id).await?;
     let mc = base_minecraft_version(&game.versions(), version_id).await?;
-    let root = crate::engine::instance::game_dir(&game, version_id, settings.isolate_versions);
     Ok(Target { dir: root.join(kind.folder()), kind, game_version: Some(mc), loader: loader::detect(&merged) })
+}
+
+async fn write_target(state: &AppState, id: &str, kind: ResourceKind) -> Result<(Target, super::DirectoryGuard)> {
+    super::modpack::ImportReservation::check_write(id)?;
+    let settings = state.settings.read().await.clone();
+    let game = GameDir::new(settings.game_dir);
+    let (root, guard) = state.writing_instance(&game, id, settings.isolate_versions)?;
+    let target = resolve_target(&game, id, kind, root).await?;
+    Ok((target, guard))
 }
 
 #[derive(Serialize)]
@@ -155,7 +170,7 @@ pub async fn resource_install(
 ) -> Result<DownloadReport> {
     let _task = state.begin_task()?;
     let job = state.cancellable(&job_id);
-    let t = target(&state, &version_id, kind).await?;
+    let (t, _write) = write_target(&state, &version_id, kind).await?;
     let root = t.dir.parent().ok_or_else(|| Error::Other("找不到资源所在的游戏目录".into()))?;
     let settings = state.settings.read().await.clone();
     let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
@@ -197,6 +212,34 @@ pub async fn mod_update_plan(app: AppHandle, state: State<'_, AppState>, job_id:
     }).await
 }
 
+async fn pending_pack(state: &AppState, id: &str) -> Result<Option<health::Report>> {
+    if !crate::engine::safepath::name_ok(id) { return Err(Error::VersionNotFound(id.into())); }
+    let game = GameDir::new(state.settings.read().await.game_dir.clone());
+    Ok(health::pending(&game.versions().join(id)))
+}
+
+#[tauri::command]
+pub async fn mod_health(state: State<'_, AppState>, version_id: String) -> Result<health::Report> {
+    if let Some(report) = pending_pack(&state, &version_id).await? { return Ok(report); }
+    let t = target(&state, &version_id, ResourceKind::Mod).await?;
+    tokio::task::spawn_blocking(move || health::check(&t.dir, t.loader, t.game_version.as_deref().unwrap_or_default())).await
+        .map_err(|_| Error::coded("resource.health", &[], "模组体检中断，请重试"))
+}
+
+#[tauri::command]
+pub async fn mod_fix_plan(app: AppHandle, state: State<'_, AppState>, job_id: String, version_id: String, filenames: Vec<String>) -> Result<InstallPlan> {
+    let _task = state.begin_task()?;
+    let job = state.cancellable(&job_id);
+    job.run(async {
+        if pending_pack(&state, &version_id).await?.is_some() {
+            return Err(Error::coded("resource.pending", &[], "整合包还有文件没下完，请先继续安装"));
+        }
+        let t = target(&state, &version_id, ResourceKind::Mod).await?;
+        let checker = checker(&state, &version_id).await?;
+        resolve::fix_plan(&api(&state).await, &t, &filenames, &checker, progress_reporter(app, job_id)).await
+    }).await
+}
+
 #[tauri::command]
 pub async fn local_resource_toggle(
     state: State<'_, AppState>,
@@ -205,15 +248,15 @@ pub async fn local_resource_toggle(
     filename: String,
     enabled: bool,
 ) -> Result<String> {
-    state.ensure_not_migrating()?;
-    let t = target(&state, &version_id, kind).await?;
+    let _task = state.begin_task()?;
+    let (t, _write) = write_target(&state, &version_id, kind).await?;
     local::set_enabled(&t.dir, &filename, enabled)
 }
 
 #[tauri::command]
 pub async fn local_resource_delete(state: State<'_, AppState>, version_id: String, kind: ResourceKind, filename: String) -> Result<()> {
-    state.ensure_not_migrating()?;
-    let t = target(&state, &version_id, kind).await?;
+    let _task = state.begin_task()?;
+    let (t, _write) = write_target(&state, &version_id, kind).await?;
     local::delete(&t.dir, &filename)
 }
 
@@ -236,7 +279,7 @@ pub async fn install_dropped(app: AppHandle, state: State<'_, AppState>, job_id:
     let _task = state.begin_task()?;
     let job = state.cancellable(&job_id);
     job.run(async {
-        let t = target(&state, &version_id, ResourceKind::Mod).await?;
+        let (t, _write) = write_target(&state, &version_id, ResourceKind::Mod).await?;
         let root = t.dir.parent().ok_or_else(|| Error::Other("找不到资源所在的游戏目录".into()))?;
         let maintain = || state.maintain(root, Error::coded("resource.busy", &[], "游戏正在启动或运行，请先退出游戏再替换资源文件"));
         dropin::install(root.to_owned(), t.loader, items, progress_reporter(app, job_id), maintain).await

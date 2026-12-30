@@ -39,14 +39,12 @@ pub async fn install_loader(
 ) -> Result<String> {
     let state: &AppState = &state;
     let _task = state.begin_task()?;
-    if !state.installing.lock().await.insert(job_id.clone()) {
-        return Err(Error::coded("install.loaderBusy", &[], "这个加载器已经在安装了，别急"));
-    }
-    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+        .unwrap_or_else(|| loader::default_version_name(kind, &mc_version, &loader_id));
+    let _name = super::versions::ensure_unused(state, &name).await?;
     let job = state.cancellable(&job_id);
-    let result = job.run(do_install(&app, state, &job_id, &mc_version, kind, &loader_id, name.as_deref())).await;
-    state.installing.lock().await.remove(&job_id);
-    result
+    let game = GameDir::new(state.settings.read().await.game_dir.clone());
+    job.run(install_game(state, &game, job_reporter(&app, &job_id), &mc_version, Some((kind, &loader_id)), Some(&name))).await
 }
 
 pub type ReportFn = Arc<dyn Fn(Stage, Progress) + Send + Sync>;
@@ -59,17 +57,11 @@ pub fn job_reporter(app: &AppHandle, job_id: &str) -> ReportFn {
     })
 }
 
-async fn do_install(app: &AppHandle, state: &AppState, job_id: &str, mc: &str, kind: LoaderKind, loader_id: &str, name: Option<&str>) -> Result<String> {
-    install_game(state, job_reporter(app, job_id), mc, Some((kind, loader_id)), name).await
-}
-
 /// 安装原版 + 可选的加载器，返回版本 id。
 /// 没有加载器但给了名字时，生成一个继承原版的同名版本（整合包实例需要自己的文件夹）。
-pub async fn install_game(state: &AppState, report: ReportFn, mc: &str, loader: Option<(LoaderKind, &str)>, name: Option<&str>) -> Result<String> {
-    let (game, concurrency) = {
-        let s = state.settings.read().await;
-        (GameDir::new(s.game_dir.clone()), s.concurrency)
-    };
+pub async fn install_game(state: &AppState, game: &GameDir, report: ReportFn, mc: &str, loader: Option<(LoaderKind, &str)>, name: Option<&str>) -> Result<String> {
+    if let Some(name) = name { install::validate_version_name(name)?; }
+    let concurrency = state.settings.read().await.concurrency;
     let platform = Platform::current();
     let mut downloader = Downloader::new(state.client.clone(), state.source().await, concurrency);
 
@@ -77,7 +69,7 @@ pub async fn install_game(state: &AppState, report: ReportFn, mc: &str, loader: 
     downloader.verify_existing = !game.version_json(mc).is_file();
     let manifest = cached_manifest(state).await?;
     let entry = manifest.find(mc).ok_or_else(|| Error::VersionNotFound(mc.to_string()))?.clone();
-    let r = install::install_vanilla(&downloader, &game, &entry, &platform, report.clone()).await?;
+    let r = install::install_vanilla(&downloader, game, &entry, &platform, report.clone()).await?;
     if let Some(f) = r.failed.first() {
         return Err(Error::coded(
             "install.vanillaFailed",
@@ -90,7 +82,7 @@ pub async fn install_game(state: &AppState, report: ReportFn, mc: &str, loader: 
     let Some((kind, loader_id)) = loader else {
         return match name {
             Some(name) if name != mc => {
-                install::create_inheriting_version(&game, name, mc)?;
+                install::create_inheriting_version(game, name, mc)?;
                 Ok(name.to_string())
             }
             _ => Ok(mc.to_string()),
@@ -107,7 +99,7 @@ pub async fn install_game(state: &AppState, report: ReportFn, mc: &str, loader: 
         _ => None,
     };
 
-    let ctx = LoaderContext { downloader: &downloader, client: &state.client, game: &game, platform: &platform, java, report };
+    let ctx = LoaderContext { downloader: &downloader, client: &state.client, game, platform: &platform, java, report };
     loader::install(&ctx, kind, mc, loader_id, name).await
 }
 
@@ -144,14 +136,13 @@ pub async fn install_optifine(
 ) -> Result<String> {
     let state: &AppState = &state;
     let _task = state.begin_task()?;
-    if !state.installing.lock().await.insert(job_id.clone()) {
-        return Err(Error::coded("install.loaderBusy", &[], "这个加载器已经在安装了，别急"));
-    }
-    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| match &forge {
+        Some(id) => loader::default_version_name(LoaderKind::Forge, &mc_version, id),
+        None => optifine::default_version_name(&mc_version, &optifine),
+    });
+    let _name = super::versions::ensure_unused(state, &name).await?;
     let job = state.cancellable(&job_id);
-    let result = job.run(do_install_optifine(&app, state, &job_id, &mc_version, &optifine, forge.as_deref(), name.as_deref())).await;
-    state.installing.lock().await.remove(&job_id);
-    result
+    job.run(do_install_optifine(&app, state, &job_id, &mc_version, &optifine, forge.as_deref(), &name)).await
 }
 
 async fn do_install_optifine(
@@ -161,8 +152,9 @@ async fn do_install_optifine(
     mc: &str,
     of: &OptiFineVersion,
     forge: Option<&str>,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<String> {
+    install::validate_version_name(name)?;
     let report = job_reporter(app, job_id);
     let (game, isolate, concurrency) = {
         let s = state.settings.read().await;
@@ -176,7 +168,7 @@ async fn do_install_optifine(
 
     match forge {
         Some(forge_id) => {
-            let id = install_game(state, report.clone(), mc, Some((LoaderKind::Forge, forge_id)), name).await?;
+            let id = install_game(state, &game, report.clone(), mc, Some((LoaderKind::Forge, forge_id)), Some(name)).await?;
             let added = async {
                 let jar = optifine::download(&downloader, &cache, mc, of, Arc::new(move |p| r(Stage::Loader, p))).await?;
                 let mods = crate::engine::instance::game_dir(&game, &id, isolate).join("mods");
@@ -193,14 +185,13 @@ async fn do_install_optifine(
             Ok(id)
         }
         None => {
-            install_game(state, report.clone(), mc, None, None).await?;
+            install_game(state, &game, report.clone(), mc, None, None).await?;
             let jar = optifine::download(&downloader, &cache, mc, of, Arc::new(move |p| r(Stage::Loader, p))).await?;
             let vanilla = VersionJson::resolve(&game.versions(), mc).await?;
             let r = report.clone();
             let java = ensure_java(state, &vanilla, &downloader, Arc::new(move |p| r(Stage::Java, p))).await?;
             report(Stage::Processor, Progress { total_files: 1, ..Default::default() });
-            let name = name.map(str::to_string).unwrap_or_else(|| optifine::default_version_name(mc, of));
-            let id = optifine::install(&game, &java, &jar, mc, of, &name).await?;
+            let id = optifine::install(&game, &java, &jar, mc, of, name).await?;
             report(Stage::Processor, Progress { total_files: 1, finished_files: 1, ..Default::default() });
             Ok(id)
         }

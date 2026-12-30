@@ -7,7 +7,7 @@ import { ref } from "vue";
 import ModpackExportDialog from "../components/ModpackExportDialog.vue";
 import { useGameStore } from "../stores/game";
 import { useAccountsStore } from "../stores/accounts";
-import { ask, formatBytes, formatDate, kindLabel, loaderLabel } from "../utils";
+import { ask, formatBytes, formatDate, kindLabel, loaderLabel, reservedVersionName } from "../utils";
 import { askText, notice } from "../dialogs";
 import { useSettingsStore } from "../stores/settings";
 import { errKey, errText, t } from "../i18n";
@@ -38,6 +38,7 @@ onMounted(() => versions.loadInstalled());
 async function rename(id: string) {
   const next = (await askText(t("versions.renamePrompt", { id }), id))?.trim();
   if (!next || next === id) return;
+  if (reservedVersionName(next)) return notice(t("err.install.reserved", { name: next }));
   try {
     await api.renameVersion(id, next);
     if (expanded.value === id) expanded.value = next;
@@ -53,6 +54,7 @@ async function rename(id: string) {
 async function copy(id: string) {
   const next = (await askText(t("versions.copyPrompt", { id }), `${id} (2)`))?.trim();
   if (!next || next === id) return;
+  if (reservedVersionName(next)) return notice(t("err.install.reserved", { name: next }));
   const job = versions.startJob(t("versions.copyJob", { id, name: next }), false);
   try {
     await api.copyVersion(id, next);

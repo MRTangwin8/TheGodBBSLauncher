@@ -10,6 +10,7 @@ const aliases = new Map([
   ["vue", import.meta.resolve("vue")],
   ["../api", moduleUrl(`
     export const api = {
+      modHealth: (...args) => globalThis.__gameTestBridge.modHealth(...args),
       launchGame: (...args) => globalThis.__gameTestBridge.launchGame(...args),
       killGame: (...args) => globalThis.__gameTestBridge.killGame(...args),
     };
@@ -57,16 +58,19 @@ function setup() {
   const dismissed = [];
   const killed = [];
   const bridge = {
+    modHealth: async () => ({ issues: [], checked: 0 }),
     launchGame: () => pending.promise,
     settingsStore: { settings: { lastVersion: "old-version" } },
     killGame: async (runId) => { killed.push(runId); },
     versions: {
+      jobs: {},
       trackLaunch(versionId) {
         const job = { versionId, status: "running" };
         jobs.push(job);
+        this.jobs[versionId] = job;
         return job;
       },
-      dismiss: (versionId) => { dismissed.push(versionId); },
+      dismiss(versionId) { dismissed.push(versionId); delete this.jobs[versionId]; },
       loadInstalled: async () => { bridge.reloads = (bridge.reloads ?? 0) + 1; },
     },
   };
@@ -96,9 +100,12 @@ test("preserves an exit and its diagnostics arriving before launch returns", asy
   assert.deepEqual(dismissed, ["test-version"]);
 });
 
-test("launching a version makes it the remembered last version right away", async () => {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("launching a version remembers it after preflight, before the game starts", async () => {
   const { store, bridge, pending } = setup();
   const launching = store.launch("test-version");
+  await tick();
   assert.equal(bridge.settingsStore.settings.lastVersion, "test-version", "不用等启动完成，首页回来就该选中它");
   pending.resolve(result());
   await launching;
@@ -203,6 +210,7 @@ test("a crash is flagged once, normal and killed exits are not, and play time is
 test("a cancelled launch is not reported as an error", async () => {
   const { store, pending, jobs } = setup();
   const launching = store.launch("test-version");
+  await tick();
   jobs[0].cancelling = true;
   pending.reject("cancelled");
   assert.equal(await launching, false);
@@ -213,9 +221,88 @@ test("does not accept a second concurrent launch", async () => {
   const { store, pending, jobs } = setup();
   const first = store.launch("test-version");
   assert.equal(await store.launch("another-version"), false);
+  await tick();
   assert.equal(jobs.length, 1);
   pending.resolve(result());
   assert.equal(await first, true);
+});
+
+const issue = (modId, severity = "error") => ({ kind: "missing", severity, modId, range: "*", current: "", disabled: [], files: [{ filename: "a.jar", version: "1" }] });
+
+test("preflight reserves the version immediately and releases it on cancellation", async () => {
+  const { store, bridge, jobs } = setup();
+  bridge.modHealth = async () => ({ issues: [issue("lib")] });
+  const pending = store.launch("pack");
+  assert.equal(bridge.versions.jobs.pack.status, "running");
+  assert.equal(bridge.versions.jobs.pack.cancellable, false);
+  await tick();
+  assert.equal(await store.launch("another"), false);
+  assert.equal(jobs.length, 1);
+  store.healthPrompt.answer(false, false);
+  assert.equal(await pending, false);
+  assert.equal(bridge.versions.jobs.pack, undefined);
+  assert.equal(store.launching, null);
+  assert.equal(bridge.settingsStore.settings.lastVersion, "old-version");
+});
+
+test("preflight never replaces a running repair and skips pending pack issues", async () => {
+  const { store, bridge } = setup();
+  const repair = { status: "running" };
+  bridge.versions.jobs.pack = repair;
+  assert.equal(await store.launch("pack"), false);
+  assert.equal(bridge.versions.jobs.pack, repair);
+  delete bridge.versions.jobs.pack;
+  bridge.modHealth = async () => ({ pending: true, issues: [issue("lib")] });
+  bridge.launchGame = async () => result();
+  assert.equal(await store.launch("pack"), true);
+  assert.equal(store.healthPrompt, null);
+});
+
+test("remembered health issues are scoped by version and set, not order", async (t) => {
+  const { store, bridge } = setup();
+  const data = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    setItem: (k,v) => data.set(k,v), getItem: (k) => data.get(k), removeItem: (k) => data.delete(k),
+  } });
+  t.after(() => original ? Object.defineProperty(globalThis, "localStorage", original) : delete globalThis.localStorage);
+  bridge.launchGame = async (version, server) => { assert.equal(server, "localhost"); return result(version); };
+  let issues = [issue("lib"), issue("second")];
+  bridge.modHealth = async () => ({ issues });
+  const first = store.launch("pack", "localhost");
+  await tick();
+  store.healthPrompt.answer(true, true);
+  assert.equal(await first, true);
+  issues.reverse();
+  assert.equal(await store.launch("pack", "localhost"), true);
+  for (const version of ["another", "pack"]) {
+    if (version === "pack") issues = [issue("new")];
+    const next = store.launch(version);
+    await tick();
+    store.healthPrompt.answer(false, false);
+    assert.equal(await next, false);
+  }
+});
+
+test("warnings, scan failures and a 5s timeout all allow launch; late errors stay silent", async (t) => {
+  const { store, bridge } = setup();
+  bridge.launchGame = async () => result();
+  bridge.modHealth = async () => ({ issues: [issue("lib", "warning")] });
+  assert.equal(await store.launch("pack"), true);
+  bridge.modHealth = async () => { throw Error("broken"); };
+  assert.equal(await store.launch("pack"), true);
+  const slow = deferred();
+  bridge.modHealth = () => slow.promise;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const next = store.launch("pack");
+  t.mock.timers.tick(4999);
+  await tick();
+  assert.equal(store.launching, "pack");
+  t.mock.timers.tick(1);
+  assert.equal(await next, true);
+  slow.resolve({ issues: [issue("late")] });
+  await tick();
+  assert.equal(store.healthPrompt, null);
 });
 
 test("late events from a cleared run do not contaminate subsequent launches", async () => {

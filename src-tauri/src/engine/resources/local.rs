@@ -43,6 +43,10 @@ pub fn safe_path(dir: &Path, filename: &str) -> Result<PathBuf> {
     Ok(dir.join(filename))
 }
 
+pub(crate) fn visible_mod(filename: &str, loader: Option<LoaderKind>) -> bool {
+    !filename.starts_with('.') || !matches!(loader, Some(LoaderKind::Fabric | LoaderKind::Quilt))
+}
+
 /// 列出目录里的资源文件（不识别来源）
 pub fn scan(dir: &Path, kind: ResourceKind) -> Vec<LocalResource> {
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
@@ -101,6 +105,27 @@ pub async fn list(client: &reqwest::Client, dir: &Path, kind: ResourceKind) -> V
     list
 }
 
+pub(super) async fn current_versions(api: &ResourceApi, dir: &Path, list: &[LocalResource]) -> Result<HashMap<String, ResourceVersion>> {
+    let hashes = hashes(dir, list).await;
+    let mr = modrinth::identify_versions(&api.client, &hashes.values().cloned().collect::<Vec<_>>()).await;
+    let mut found: HashMap<_, _> = hashes.iter().filter_map(|(name, hash)| {
+        Some((name.clone(), mr.as_ref().ok()?.get(hash)?.clone()))
+    }).collect();
+    let rest: Vec<_> = list.iter().filter(|r| !found.contains_key(&r.filename)).collect();
+    if !rest.is_empty() {
+        let cf = async {
+            let matches = matched_files(api, dir, &rest).await?;
+            let files = curseforge::versions_by_hash(api, &matches.iter().map(|m| m.2).collect::<Vec<_>>()).await?;
+            for (name, _, _) in matches {
+                if let Some(v) = hashes.get(&name).and_then(|h| files.get(h)) { found.insert(name, v.clone()); }
+            }
+            Ok::<_, Error>(())
+        }.await;
+        if mr.is_err() { cf?; }
+    }
+    Ok(found)
+}
+
 /// 一个可以更新的模组
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,7 +158,8 @@ pub struct UpdateCheck {
 /// 检查 mods 文件夹里的模组有没有新版本（按这个版本的游戏版本和加载器筛选）。
 /// 先用 SHA1 问 Modrinth，认不出的再用指纹问 CurseForge；一边出错不影响另一边，两边都失败才报错
 pub async fn check_updates(api: &ResourceApi, dir: &Path, game_version: Option<&str>, loader: Option<LoaderKind>) -> Result<UpdateCheck> {
-    let list = scan(dir, ResourceKind::Mod);
+    let mut list = scan(dir, ResourceKind::Mod);
+    list.retain(|f| visible_mod(&f.filename, loader));
     let by_file = hashes(dir, &list).await;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -164,6 +190,7 @@ async fn modrinth_updates(
     loader: Option<LoaderKind>,
 ) -> Result<(Vec<ModUpdate>, Vec<String>)> {
     let sha1s: Vec<String> = by_file.values().cloned().collect();
+    if sha1s.is_empty() { return Ok((vec![], vec![])); }
     let current = modrinth::identify_versions(client, &sha1s).await?;
     let known: Vec<String> = sha1s.iter().filter(|h| current.contains_key(*h)).cloned().collect();
     let latest = modrinth::latest_versions(client, &known, game_version, loader).await?;
@@ -290,6 +317,9 @@ pub fn set_enabled(dir: &Path, filename: &str, enabled: bool) -> Result<String> 
     let base = filename.strip_suffix(DISABLED).unwrap_or(filename);
     let target = if enabled { base.to_string() } else { format!("{base}{DISABLED}") };
     if target != filename {
+        if dir.join(&target).try_exists()? {
+            return Err(Error::coded("resource.exists", &[("name", &target)], format!("文件「{target}」已经存在，请先处理重名文件")));
+        }
         std::fs::rename(&from, dir.join(&target))?;
     }
     Ok(target)
@@ -308,6 +338,17 @@ pub fn delete(dir: &Path, filename: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hidden_updates_are_not_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".lib.jar"), []).unwrap();
+        let api = ResourceApi { client: reqwest::Client::new(), curseforge_key: None };
+        for loader in [LoaderKind::Fabric, LoaderKind::Quilt, LoaderKind::Forge] {
+            let report = check_updates(&api, tmp.path(), None, Some(loader)).await.unwrap();
+            assert_eq!(report.unknown, usize::from(loader == LoaderKind::Forge));
+        }
+    }
 
     #[test]
     fn scans_toggles_and_deletes() {

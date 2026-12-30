@@ -18,11 +18,13 @@
 2. **素材全部原创**：图标（`PixelIcon` / `ModernIcon`）、背景、Logo 一律用 CSS 或 SVG 自己画。不用 MCBBS 官方 Logo 或图片，也不用其他启动器（HMCL、PCL、BakaXL 等）的素材和名字。界面文案里不提其他启动器。
 3. **凭据安全**：
    - 账号令牌经 AES-GCM 加密存在 `accounts.json`，密钥在系统钥匙串，见 `engine/auth/vault.rs`。
+   - 启动和微软换皮肤共用 `microsoft::session`，按账号加锁刷新；微软和外置登录都用 `update_session` 一起回写名字、UUID 和凭据，不能用会切换当前账号的 `upsert`。
+   - 换肤或恢复默认以服务器成功为准，直接更新 Pinia 的 `skins`；`cache/skins` 的图片和模型信息成对保存，缓存失败尽量清掉两者。不要马上查询会话服务器（可能返回旧皮肤）；上传核对预览时的 SHA1，只在 401 后重试一次。
    - 不要打印令牌，不要把令牌写进日志，也不要把令牌传给前端。
    - CurseForge Key 由用户自己在设置里填写，不要写进代码或提交。
    - **密钥文件永远不放在仓库目录里**：生成更新签名密钥等文件时用仓库外的**绝对路径**（`~` 在有的 Windows 终端里不会展开，会在当前目录建出一个叫 `~` 的文件夹）；`.gitignore` 已忽略 `*.key`、`*.key.pub`、`.tauri/` 和 `/~/` 作为兜底。
    - **提交前必须看一眼 `git status`**，不要无脑 `git add -A`；用户刚在仓库里生成或下载过东西时尤其要看。2026-10-26 就是这样把更新私钥提交并推送到了公开仓库，只能作废重新生成。
-4. **快捷键屏蔽**：`src/shortcuts.ts` 屏蔽了 F12、Ctrl+P、Ctrl+R 等浏览器行为，新增功能不要依赖这些按键。
+4. **快捷键屏蔽**：`src/shortcuts.ts` 屏蔽了 F12、Ctrl+P、Ctrl+R 等浏览器行为，新增功能不要依赖这些按键。全局启动快捷键在弹窗（包括 `dialog[open]`）里不触发。
 5. **界面文案不写死在组件里**：一律写进 `src/i18n/` 的语言包，简体中文是原文，English、日本語要同步补齐（见第 4 节「多语言」）。中文可以带一点论坛味（"神权""版主提示"），但要说清楚。
 6. **只在维护者明确要求时提交**。提交信息用中文，一行概括，例如 `资源中心：……`。
 
@@ -112,8 +114,10 @@ src/
 - **公告栏**：`engine/announce.rs` 启动时从仓库根目录的 `announcements.json` 拉一次（运行期间不拉），格式、发布方法、限制见 [docs/ANNOUNCEMENTS.md](docs/ANNOUNCEMENTS.md)。内容全部当纯文本、链接只放行 http(s)；提交公告时在提交说明里写 `[skip ci]`，免得白白跑一次构建。
 
 ### 资源安装与模组中文名
+- 模组体检只检查顶层依赖和顶层之间的冲突；内嵌模组仅作可能的提供者，别名不算顶层重复。体检查 4 层（Fabric / Quilt 也查清单声明的合法路径），`check_jar` 查 2 层。NeoForge 从 1.20.5 / 24w14a 起只认自己的清单；Fabric / Quilt 的点号开头文件只展示，不算已装。清单字段和条数要限长，缺前置按 ID 合并；有 Fabric / Quilt 依赖覆盖文件时，缺失、版本、冲突只警告。读失败不缓存。
+- 启动从体检开始占用版本任务，取消时释放；最多等 5 秒，只有错误才询问。有待续传清单时返回 `pending`，先继续安装。补前置只从问题文件展开，按全部启用且适用的顶层模组约束选版本，预检下载失败就重试，不更新本体；明确不满足时同项目最多另试 6 个，跨平台按 SHA1 和主 ID 去重。`mod_ids` 只额外认 Fabric 别名，文件身份用 `primary_mod_ids`。
 - 下载、批量更新和拖入共用 `engine/resources/resolve/transaction.rs`：在目标盘 `.godbbs-staging` 备齐文件，拿换入锁后复核，整批成功才清旧文件；回滚失败保留 `old`。批量更新用 `mod_update_plan` 合并前置。
-- 目录占用按实际游戏目录登记（共享目录也算）：启动用 `launching`，替换资源、维护存档等用 `maintain`，守卫覆盖实际写入；长任务另用 `begin_task` 防迁移。
+- 目录占用按实际游戏目录登记（共享目录也算）：启动用 `launching`，替换资源、维护存档用 `maintain`。资源安装、拖入、开关、删除、删截图和整合包导出全程持有 `writing_instance`，可与启动、维护共存，和交换目录的 `Exclusive` 双向互斥；长任务另用 `begin_task` 防迁移。
 - 拖入由 `dropin.rs` 按内容识别，安装时复查暂存副本、主模组 id 和替换清单，不能信前端给的类型或路径。浏览器加 `?mockDrop` 看混合拖入。
 - `src/mod-names.json` 每行一条 `{ en, slugs, zh, alias }`，中文名唯一，平台 slug 全小写，未知可留空数组；核对后追加并跑 `tests/mod-search.test.mjs`。表随 `mod-search.ts` 按需加载。
 
@@ -134,14 +138,21 @@ src/
 - **存档就在版本文件夹里**，任何会删、覆盖、改名版本文件夹的代码都要先想到存档：
   - 装加载器、导入整合包只往**自己刚新建的** `versions/<名字>` 里写（`create_version_dir`，已存在就报错），失败时也只删这个目录；`version.json` 最后才写。不要用安装器自带的 id 当临时目录，那里可能是用户的旧版本。
   - `delete_version(id, permanent)` 默认进系统回收站；进不了回收站时报 `install.trash`，由界面再确认一次才彻底删除。还有版本 `inheritsFrom` 它时拒绝删除。
-  - 改名、复制、删除开头调 `ensure_unused`：正在运行或正在安装的版本不能动。改名后设置里的「上次启动的版本」和快捷按钮跟着改。
+  - 改名、复制、删除持有 `ensure_unused` 返回的守卫，目标名也要占用。新名字不能与内部 JSON 重名，旧名字允许改走；安装原版先检查同名 JSON 和整合包配置，不能覆盖其他实例。改名后「上次启动的版本」和快捷按钮跟着改。
+  - `IMPORTS` 区分构建中的新名字（`Building`）与更新、关联的旧名字（`Reserved`）；两者都禁止补全、保存设置和改动名字，只有旧名字可启动和写玩家文件，读取不限。名字按 `fold` 比较。启动准备和补全在 `installing` 下原子互斥。导入、更新立即写隔离配置，清理和交换前核对创建标记。
 - **补全文件** `repair_version(id)`：任何版本都能用，校验整条 `inheritsFrom` 链的内容（不只看大小），整合包没下完的文件也一起补。装到一半的版本在目录里有未完成标记。
 - **整合包没下完的文件**记在 `versions/<id>/.modpack-pending.json`（`engine/modpack/pending.rs`）：下载失败保留实例、报 `modpack.partial`，之后「继续安装」接着下；用户取消才删掉实例。
+- **整合包更新**（`engine/modpack/update.rs`）：导入或关联时把作者的文件哈希和启动参数记在 `.modpack-files.json`，不能用玩家改过的内容重建基准，也不要把内部清单导出。
+  - 更新、关联拒绝待续装实例，从下载前就持有 `begin_task` 和名字守卫，固定游戏目录。`modpack_update` 接收本地 `path` 或在线 `version` 二选一。无 SHA1 缓存键带包文件 SHA1，锁持有到清理结束；只用实际下载或写入时的哈希补基准，未知哈希的非模组按可能改过处理。
+  - 备齐后安装到新目录，独占旧目录再复制。`saves` 按整个世界替换新模板，和 `options.txt`、`servers.dat` 一样不做作者哈希去重。路径比较用 `fold`，落盘保留拼写；仅按新旧加载器可见的 `mods` 直接子文件匹配禁用状态和主 ID，不用别名。只有新环境才报错时才自动禁用玩家模组。
+  - 导出每层过滤内部文件，候选排除共享目录里的版本、依赖和资源库。更新报告排队展示，预览和报告显示包内提示；刷新实例表单用 `mergeForm`。
+  - 交换名字用 `rename_version_then` 保留原始 JSON 直到第二次改名成功；失败只清本次新建目录，成功后不再响应取消，不修改上次启动项或快捷按钮。
 - **真实 MC 版本**：改过名、复制出来的原版从名字看不出版本，用 `base_minecraft_version`（先读 `godbbsMcVersion` 字段，再读 jar 里的 `version.json`），不要自己从 id 猜。
-- **配置类 JSON** 一律用 `engine/fsutil.rs`：`write_atomic` 先写临时文件再改名；`read_json` 读不懂时把原文件另存成 `.broken`，不会悄悄用默认值盖掉。
+- **配置类 JSON** 一律用 `engine/fsutil.rs`：`write_atomic` 先写同目录短临时名 `.<UUID>.tmp` 再改名；`read_json` 读不懂时把原文件另存成 `.broken`，不会悄悄用默认值盖掉。
 - **关闭窗口**：有任务在跑时后端拦下关闭、发 `close-requested`，界面问过用户后调 `close_answer`。应用内更新在下载完、安装前还会再查一次有没有任务或游戏在跑。
 
 ### 启动规则
+- 复制按键依次看真实 MC 版本、JSON 的 `jar`、客户端 `world_version`、目标设置，无法判断新旧就拒绝。持有目标目录 `maintain`，先备份再按字节合并。不带来源语言，目标缺 `lang` 时按 `gameLanguage` 和版本补。1.13+ 目标数据版本低于 1631 或无有效版本且含数字键码时，转换剩余键、语言转小写并写 1631，后续交给游戏升级；已有 ≥1631 的版本保留，无版本且无数字键码才补客户端 `world_version`（取不到用 1631）。旧版目标遇到新键名则转回数字并去掉 `version`，剩余键无法转换时删行，不计入复制数。
 - **Java**：优先用主版本号正好的；没有就下载；下载失败才退而用更高版本的 Java。64 位系统上不用 32 位 Java。自己下载的运行时带完成标记，没标记的当作没装好。
 - **natives 只解压旧格式的**（1.18 及以前）：1.19 起的 `:natives-xxx` 独立库和官方启动器一样不解压，由 LWJGL 自己解到临时目录。多解一份会让 LWJGL 改用这份刚生成的文件，被杀毒软件扫描占住时游戏直接崩。
 - **登录服务器连不上**（`Error::is_transient()`：网络错误、5xx、429）时用上次的登录信息离线启动，`LaunchResult.offline = true`，日志页会提示；明确的登录失效才要求重新登录。
@@ -153,7 +164,7 @@ src/
 - **游戏退出是否正常**由后端判断（`GameExit.normal`）：退出码 0，或者退出码不是 0 但日志结尾有 `Stopping!`、没有崩溃报告、也没查出明确的错误（不少模组会让正常关闭的游戏带着非 0 的退出码）。界面不要再只看退出码。
 - **取消**：长任务命令里写 `let job = state.cancellable(&job_id); job.run(…).await`，界面的「取消」调 `cancel_job`。
   - 取消标志是 task-local（`engine/cancel.rs`）：`Downloader::download_all` 自动停下（`.part` 留着续传），其他长步骤里调 `cancel::check()?`；`spawn_blocking` 里拿不到，先 `cancel::current()` 取出来传进去。
-  - `JobGuard::run` 只把**失败**换成「已取消」，已经成功的结果原样返回（比如游戏刚好启动了）。
+  - `JobGuard::run` 只把**失败**换成「已取消」，已经成功的结果原样返回（比如游戏刚好启动了）。换入、回滚错误和 `install.renameStuck` 必须保留；改名卡住时界面显示恢复位置并刷新版本列表。
   - 前端 `startJob(id, cancellable)`：后端没登记取消的任务（如导出整合包）传 `false`，不显示按钮。
 - **外部来源的路径**（整合包条目、版本 json 里的库路径和 inheritsFrom、资源平台给的文件名）一律过 `engine/safepath.rs`：`rel` / `join` 不合格就拒绝，必须拼出路径的地方用 `join_lossy`；往新建目录里写之前用 `no_links` 确认路径上没有符号链接 / junction。
 

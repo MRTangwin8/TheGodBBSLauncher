@@ -1607,6 +1607,7 @@ version = "0.4.4"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "chrono",
  "dirs 6.0.0",
  "flate2",
  "futures",
@@ -1614,6 +1615,7 @@ dependencies = [
  "hickory-resolver",
  "keyring",
  "md-5",
+ "png",
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",

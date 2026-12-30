@@ -61,8 +61,11 @@ pub async fn resume(downloader: &Downloader, dir: &Path, on_progress: ProgressFn
     if !exists(dir) {
         return Ok(DownloadReport::default());
     }
-    let report = downloader.download_all(tasks(dir), on_progress).await;
+    let mut report = downloader.download_all(tasks(dir), on_progress).await;
     crate::engine::cancel::check()?;
+    if report.failed.is_empty() || !report.unhashed_downloads.is_empty() {
+        super::update::Baseline::complete(dir, std::mem::take(&mut report.unhashed_downloads), report.failed.is_empty()).await?;
+    }
     if let Some(f) = report.failed.first() {
         // 只显示包内的相对路径，完整路径太长看不清
         let failed = Path::new(&f.path);

@@ -3,7 +3,7 @@ import { computed, reactive, ref } from "vue";
 import { api, onGameExit, onGameLog } from "../api";
 import { useVersionsStore } from "./versions";
 import { useSettingsStore } from "./settings";
-import type { CrashAnalysis, GameExit } from "../api/types";
+import type { CrashAnalysis, GameExit, ModIssue } from "../api/types";
 
 export interface GameRun {
   runId: string;
@@ -31,6 +31,7 @@ export const useGameStore = defineStore("game", () => {
   const current = ref<string | null>(null);
   const launching = ref<string | null>(null);
   const error = ref<string | null>(null);
+  const healthPrompt = ref<{ versionId: string; issues: ModIssue[]; answer: (launch: boolean, remember: boolean) => void } | null>(null);
   /** 刚崩溃、用户还没看过分析的那次运行（CrashNotice 用） */
   const crashed = ref<string | null>(null);
 
@@ -80,16 +81,62 @@ export const useGameStore = defineStore("game", () => {
     }
   });
 
+  async function preflight(versionId: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const report = await Promise.race([
+        api.modHealth(versionId),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 5000); }),
+      ]);
+      if (!report || report.pending) return true;
+      const key = `modHealth:${versionId}`;
+      const issues = report.issues;
+      // 文件时间、显示名和扫描顺序不改变问题本身。
+      const fingerprint = JSON.stringify([...new Set(issues.map((i) => JSON.stringify([
+        i.kind, i.severity, i.modId, i.range, i.current, i.files.map((f) => [f.filename, f.version]), [...i.disabled].sort(),
+      ])))].sort());
+      try {
+        if (localStorage.getItem(key) === fingerprint) return true;
+        localStorage.removeItem(key);
+      } catch { /* 存储不可用时仍可手动选择 */ }
+      if (!issues.some((i) => i.severity === "error")) return true;
+      return new Promise<boolean>((resolve) => {
+        healthPrompt.value = { versionId, issues, answer: (launch, remember) => {
+          healthPrompt.value = null;
+          if (remember) {
+            try { localStorage.setItem(key, fingerprint); } catch { /* 不影响这次启动 */ }
+          }
+          resolve(launch);
+        } };
+      });
+    } catch {
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function launch(versionId: string, server?: string | null): Promise<boolean> {
     if (launching.value) return false;
     const versions = useVersionsStore();
+    if (versions.jobs[versionId]?.status === "running") {
+      error.value = JSON.stringify({ i18n: "err.install.busy", args: { id: versionId } });
+      return false;
+    }
+    const job = versions.trackLaunch(versionId);
+    job.cancellable = false;
     launching.value = versionId;
     error.value = null;
+    if (!(await preflight(versionId))) {
+      versions.dismiss(versionId);
+      launching.value = null;
+      return false;
+    }
     // 后端一开始启动就把它记成「上次启动的版本」，界面这份设置也要跟上：
     // 不然回到首页选中的还是旧版本，之后保存别的设置时还会把旧值写回去
     const settings = useSettingsStore().settings;
     if (settings) settings.lastVersion = versionId;
-    const job = versions.trackLaunch(versionId);
+    job.cancellable = true;
     try {
       const r = await api.launchGame(versionId, server);
       runs[r.runId] = {
@@ -133,5 +180,5 @@ export const useGameStore = defineStore("game", () => {
     if (current.value === runId) current.value = runList.value[0]?.runId ?? null;
   }
 
-  return { runs, runList, running, current, launching, error, crashed, launch, kill, clear };
+  return { runs, runList, running, current, launching, healthPrompt, error, crashed, launch, kill, clear };
 });

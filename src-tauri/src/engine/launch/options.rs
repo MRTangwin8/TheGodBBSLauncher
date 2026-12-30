@@ -5,6 +5,8 @@ use std::path::Path;
 
 use crate::engine::Result;
 
+pub mod keys;
+
 /// 1.11 起语言代码全小写（`zh_cn`），之前是 `zh_CN`
 const LOWERCASE_SINCE: &str = "2016-11-14";
 
@@ -15,14 +17,11 @@ fn valid(lang: &str) -> bool {
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
-fn for_version(lang: &str, release_time: Option<&str>) -> String {
-    match release_time {
-        Some(t) if t < LOWERCASE_SINCE => match lang.split_once('_') {
-            Some((l, r)) => format!("{l}_{}", r.to_ascii_uppercase()),
-            None => lang.to_string(),
-        },
-        _ => lang.to_string(),
+fn for_version(lang: &str, lowercase: bool) -> String {
+    if !lowercase {
+        if let Some((l, r)) = lang.split_once('_') { return format!("{l}_{}", r.to_ascii_uppercase()); }
     }
+    lang.to_string()
 }
 
 /// 写了返回 true
@@ -32,7 +31,7 @@ pub fn seed_language(game_dir: &Path, lang: &str, release_time: Option<&str>) ->
         return Ok(false);
     }
     std::fs::create_dir_all(game_dir)?;
-    std::fs::write(file, format!("lang:{}\n", for_version(lang, release_time)))?;
+    std::fs::write(file, format!("lang:{}\n", for_version(lang, release_time.is_none_or(|t| t >= LOWERCASE_SINCE))))?;
     Ok(true)
 }
 
@@ -53,9 +52,11 @@ mod tests {
 
     #[test]
     fn old_versions_use_uppercase_region() {
-        assert_eq!(for_version("zh_cn", Some("2016-06-23T09:17:32+00:00")), "zh_CN");
-        assert_eq!(for_version("zh_cn", Some("2016-11-14T13:16:58+00:00")), "zh_cn");
-        assert_eq!(for_version("zh_cn", None), "zh_cn");
+        for (time, lang) in [(Some("2016-06-23T09:17:32+00:00"), "zh_CN"), (Some("2016-11-14T13:16:58+00:00"), "zh_cn"), (None, "zh_cn")] {
+            let dir = tempfile::tempdir().unwrap();
+            seed_language(dir.path(), "zh_cn", time).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("options.txt")).unwrap(), format!("lang:{lang}\n"));
+        }
     }
 
     #[test]

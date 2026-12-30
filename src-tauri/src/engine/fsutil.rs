@@ -13,8 +13,7 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> 
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     std::fs::create_dir_all(&dir)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         #[cfg(unix)]
@@ -34,10 +33,15 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> 
 
 /// 改名覆盖。Windows 上杀毒软件可能正好占着目标文件，稍等再试几次
 fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_retry(from, to, 5)
+}
+
+/// 最多等 0.02 × max² 秒左右；整个文件夹改名时里面任何一个文件被占着都会失败，要多等一会儿
+pub fn rename_retry(from: &Path, to: &Path, max: u64) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(from, to) {
-            Err(_) if cfg!(windows) && tries < 5 => {
+            Err(e) if cfg!(windows) && tries < max && e.kind() != std::io::ErrorKind::NotFound => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(40 * tries));
             }
@@ -63,6 +67,11 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     }
 }
 
+// 更新事务只能读旧实例，解析失败时不能在里面写 .broken，也不能用默认值继续。
+pub fn read_json_strict<T: DeserializeOwned>(path: &Path) -> crate::engine::Result<T> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +84,14 @@ mod tests {
         write_atomic(&f, "22").unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "22");
         assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_accepts_long_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.json", "x".repeat(245)));
+        write_atomic(&path, "ok").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"ok");
     }
 
     #[test]

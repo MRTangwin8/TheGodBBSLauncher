@@ -1,12 +1,14 @@
 //! 微软正版登录：设备码 → MSA 令牌 → Xbox Live → XSTS → Minecraft 令牌 → 档案。
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 
-use super::{now, Secret};
+use super::{now, store::AccountStore, Secret};
 use crate::engine::{Error, Result};
 
 /// Entra 应用注册的客户端 ID（公共客户端，无密钥）
@@ -44,6 +46,49 @@ pub struct McSession {
     pub name: String,
     pub uuid: String,
     pub secret: Secret,
+}
+
+pub fn expired() -> Error {
+    Error::coded("auth.msExpired", &[], "正版登录已过期，请重新登录")
+}
+
+fn stored(store: &AccountStore, id: &str) -> Result<McSession> {
+    let lost = || Error::coded("auth.msLost", &[], "正版登录信息丢失，请重新登录");
+    let account = store.get(id).ok_or_else(lost)?;
+    Ok(McSession {
+        name: account.name.clone(),
+        uuid: account.uuid.clone(),
+        secret: store.secret(id)?.ok_or_else(lost)?,
+    })
+}
+
+pub async fn session(
+    accounts: &Mutex<AccountStore>, client: &reqwest::Client, id: &str, rejected: Option<&str>,
+) -> Result<McSession> {
+    session_with(accounts, id, rejected, |token| async move { refresh(client, &token).await }).await
+}
+
+async fn session_with<F: Future<Output = Result<McSession>>>(
+    accounts: &Mutex<AccountStore>, id: &str, rejected: Option<&str>, renew: impl FnOnce(String) -> F,
+) -> Result<McSession> {
+    let locks = accounts.lock().await.microsoft_locks(id)?;
+    let _guard = locks.refresh.lock().await;
+    // 排队期间可能已经刷新过；401 也只强制刷新被拒绝的那一份令牌。
+    let current = stored(&*accounts.lock().await, id)?;
+    if !current.secret.is_expired() && rejected != Some(current.secret.access_token.as_str()) {
+        return Ok(current);
+    }
+    let next = renew(current.secret.refresh_token.clone().ok_or_else(expired)?).await?;
+    if next.uuid != current.uuid {
+        return Err(expired());
+    }
+    let mut store = accounts.lock().await;
+    let latest = stored(&store, id)?;
+    if latest.secret.access_token != current.secret.access_token || latest.secret.refresh_token != current.secret.refresh_token {
+        return Ok(latest);
+    }
+    store.update_session(id, &next.name, &next.uuid, &next.secret)?;
+    Ok(next)
 }
 
 fn oauth_error(e: OAuthError) -> Error {
@@ -143,7 +188,10 @@ pub async fn refresh(client: &reqwest::Client, refresh_token: &str) -> Result<Mc
         return Err(e);
     }
     if !resp.status().is_success() {
-        let code = resp.json::<OAuthError>().await.map(|e| e.error).unwrap_or_default();
+        // 只认 invalid_grant 这样的错误代号，避免错误正文回显提交的凭据。
+        let status = resp.status().as_u16().to_string();
+        let code = resp.json::<OAuthError>().await.map(|e| e.error).ok()
+            .filter(|c| (1..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).unwrap_or(status);
         return Err(Error::coded("auth.msInvalid", &[("code", &code)], format!("正版登录已失效，请重新登录（{code}）")));
     }
     let token: MsToken = resp.json().await?;
@@ -252,6 +300,67 @@ async fn login_minecraft(client: &reqwest::Client, ms: &MsToken) -> Result<McSes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::auth::{vault::Vault, Account, AccountKind};
+
+    fn accounts(dir: &std::path::Path) -> Mutex<AccountStore> {
+        let mut store = AccountStore::load(dir.join("accounts.json"), Vault::from_key(&[7; 32]));
+        for id in ["other", "player"] {
+            let account = Account {
+                id: id.into(), kind: AccountKind::Microsoft, name: id.into(), uuid: id.into(), server: None, server_name: None,
+            };
+            let secret = Secret { access_token: "old".into(), refresh_token: Some("once".into()), expires_at: 1, ..Default::default() };
+            store.upsert(account, Some(&secret)).unwrap();
+        }
+        Mutex::new(store)
+    }
+
+    fn renewed() -> McSession {
+        McSession {
+            uuid: "player".into(), name: "renamed".into(),
+            secret: Secret { access_token: "new".into(), expires_at: now() + 3600, refresh_token: Some("rotated".into()), ..Default::default() },
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_and_delayed_401_share_one_renewal_without_reselecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = accounts(dir.path());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let renew = |_: String| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            accounts.lock().await.select("other")?;
+            Ok(renewed())
+        };
+        let (game, upload) = tokio::join!(
+            session_with(&accounts, "player", None, renew),
+            session_with(&accounts, "player", None, renew),
+        );
+        assert_eq!(game.unwrap().name, "renamed");
+        assert_eq!(upload.unwrap().name, "renamed");
+        session_with(&accounts, "player", Some("old"), renew).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let saved = AccountStore::load(dir.path().join("accounts.json"), Vault::from_key(&[7; 32]));
+        assert_eq!(saved.selected().unwrap().id, "other");
+        assert_eq!(saved.get("player").unwrap().name, "renamed");
+        assert!(saved.secret("player").unwrap().unwrap().refresh_token.as_deref() == Some("rotated"));
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_never_recreates_a_removed_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = accounts(dir.path());
+        accounts.lock().await.update_session("player", "player", "player", &renewed().secret).unwrap();
+        let result = session_with(&accounts, "player", Some("new"), |_| async {
+            accounts.lock().await.remove("player")?;
+            Ok(renewed())
+        }).await;
+        assert!(result.is_err());
+        let mut saved = AccountStore::load(dir.path().join("accounts.json"), Vault::from_key(&[7; 32]));
+        assert!(saved.get("player").is_none() && saved.secret("player").unwrap().is_none());
+        assert!(saved.update_session("player", "renamed", "player", &renewed().secret).is_err());
+        assert_eq!(saved.selected().unwrap().id, "other");
+    }
 
     #[test]
     fn device_code_serializes_camel_case() {

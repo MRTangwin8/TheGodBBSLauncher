@@ -1,6 +1,7 @@
 // 浏览器预览用的假数据，只为看界面，不做任何真实下载或登录
 import type { AccountList, InstalledVersion, MpState, Settings, VersionManifest } from "./types";
 import type { Dropped, DropSelection, LocalResource, SearchQuery } from "./types";
+import type { ModpackOrigin, PackPlatform, ResourceVersion } from "./types";
 
 const ids: [string, VersionManifest["versions"][number]["type"], string][] = [
   ["24w44a", "snapshot", "2024-10-30"],
@@ -64,6 +65,41 @@ const accounts: AccountList = {
   selected: "a1",
 };
 
+const mockSkins = new Map<string, import("./types").Skin>();
+async function mockSkinPreview() {
+  const dataUrl = mockSkin();
+  const bytes = Uint8Array.from(atob(dataUrl.split(",")[1]), (c) => c.charCodeAt(0));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
+  const sha1 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  return { dataUrl, width: 64, height: 64, sha1 };
+}
+
+function mockSkin() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext("2d")!;
+  const colors = getComputedStyle(document.documentElement);
+  const paint = (color: string, x: number, y: number, w: number, h: number) => {
+    ctx.fillStyle = colors.getPropertyValue(`--${color}`).trim();
+    ctx.fillRect(x, y, w, h);
+  };
+  paint("wood", 8, 8, 8, 8);
+  paint("gold", 8, 8, 8, 2);
+  paint("grass-light", 9, 12, 2, 1);
+  paint("grass-light", 13, 12, 2, 1);
+  paint("grass", 20, 20, 8, 12);
+  paint("gold", 23, 20, 2, 8);
+  for (const [x, y] of [[44, 20], [36, 52]]) {
+    paint("grass-dark", x, y, 4, 12);
+    paint("gold", x, y + 9, 4, 2);
+  }
+  for (const [x, y] of [[4, 20], [20, 52]]) {
+    paint("wood", x, y, 4, 12);
+    paint("grass-dark", x, y + 9, 4, 3);
+  }
+  return canvas.toDataURL();
+}
+
 const modpackPage = {
   total: 2,
   hits: [
@@ -72,6 +108,12 @@ const modpackPage = {
   ],
 };
 
+const packs = new Map<string, ModpackOrigin & { baseline: boolean }>();
+for (const [id, baseline] of [["Fabulously Optimized", true], ["Fabulously Optimized (Legacy)", false]] as const) {
+  installed.push({ ...installed[0], id, modpack: "Fabulously Optimized", mcVersion: "1.21", inheritsFrom: "1.21" });
+  packs.set(id, { name: "Fabulously Optimized", format: "Modrinth", version: "6.4.1", baseline,
+    ...(baseline ? { source: "modrinth", projectId: "1KVo5zza", versionId: "fo0" } as const : {}) });
+}
 let instanceSettings: Record<string, unknown> = {};
 let mockServers = [
   { name: "神权生存服", ip: "play.example.com", icon: null, hidden: false },
@@ -117,6 +159,38 @@ function mpState(): MpState {
 }
 
 const mockLocal = new Map<string, LocalResource[]>();
+const mockRuns = new Map<string, string>();
+function endRun(runId: string, killed: boolean) {
+  const versionId = mockRuns.get(runId);
+  if (!versionId) return;
+  mockRuns.delete(runId);
+  window.dispatchEvent(new CustomEvent("mock-game-exit", { detail: { runId, versionId, killed, code: 0, normal: true, analysis: null } }));
+}
+const healthPreview = new URLSearchParams(location.search).has("mockHealth");
+const pendingPreview = new URLSearchParams(location.search).get("mockHealth") === "pending";
+if (pendingPreview) installed[0].incomplete = true;
+if (healthPreview) {
+  mockLocal.set(`${installed[0].id}:mod`, ["map-1.jar", "map-2.jar", "atlas.jar", "icons.jar.disabled", "guide.jar"].map((filename) => ({
+    filename, enabled: !filename.endsWith(".disabled"), size: 120000, projectId: null, slug: null, title: null, version: filename === "map-2.jar" ? "2.0" : "1.0",
+  })));
+}
+
+function mockHealth(versionId: string) {
+  if (pendingPreview && installed[0]?.id === versionId && installed[0].incomplete) return { pending: true, checked: 0, issues: [] };
+  const list = mockLocal.get(`${versionId}:mod`) ?? [];
+  const active = list.filter((m) => m.enabled);
+  const files = active.map((m, i) => ({ filename: m.filename, name: m.title ?? "", version: m.version ?? "", modified: 1792700000000 + i * 60000 }));
+  const issues: import("./types").ModIssue[] = [];
+  const maps = files.filter((f) => f.filename.startsWith("map-"));
+  if (maps.length > 1) issues.push({ kind: "duplicate", severity: "error", modId: "map", files: maps, disabled: [], range: "", current: "" });
+  for (const [root, modId] of [["atlas.jar", "icons"], ["guide.jar", "library"]]) {
+    const file = files.find((f) => f.filename === root);
+    if (!file || active.some((m) => m.filename === `${modId}.jar`)) continue;
+    const disabled = list.filter((m) => m.filename === `${modId}.jar.disabled`).map((m) => m.filename);
+    issues.push({ kind: "missing", severity: "error", modId, files: [file], disabled, range: ">=1", current: "" });
+  }
+  return { checked: active.length, issues, pending: false };
+}
 function mockModSearch(q: SearchQuery, source: unknown) {
   if (q.kind !== "mod") return;
   if (source !== "klpbbs" && /\p{Script=Han}/u.test(q.query)) return { total: 0, hits: [] };
@@ -183,8 +257,9 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     game_dir_migrate_cancel: () => undefined,
     quick_run_program: () => undefined,
     instance_info: () => ({
-      settings: { isolated: false, javaPath: null, memoryMb: null, jvmArgs: "", gameArgs: "", ...instanceSettings },
-      modpack: null,
+      settings: { isolated: packs.has(String(args?.versionId)), javaPath: null, memoryMb: null, jvmArgs: packs.get(String(args?.versionId))?.version === "6.5.0" ? "-XX:+UseG1GC" : "", gameArgs: "", ...instanceSettings },
+      modpack: packs.get(String(args?.versionId)) ?? null,
+      modpackBaseline: packs.get(String(args?.versionId))?.baseline ?? false,
       gameDir: "C:\\Users\\Steve\\GodBBSLauncher\\.minecraft\\versions\\" + String(args?.versionId ?? ""),
       globalIsolate: settings.isolateVersions,
       playTimeSecs: 45000,
@@ -226,6 +301,16 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     screenshot_open: () => undefined,
     screenshot_reveal: () => undefined,
     screenshot_delete: () => undefined,
+    options_sources: () => !settings.isolateVersions ? [] : installed.filter((v) => v.id !== args!.versionId).map((v, i) => ({ id: v.id, keys: 38 + i, modified: v.lastPlayed })),
+    copy_options: () => ({ copied: 37, skipped: 1, common: args!.common ? 9 : 0 }),
+    launch_game: () => {
+      if (pendingPreview && installed[0]?.id === args!.versionId) installed[0].incomplete = false;
+      const runId = `mock-${Date.now()}`;
+      mockRuns.set(runId, String(args!.versionId));
+      setTimeout(() => endRun(runId, false), 15000);
+      return { runId, versionId: args!.versionId, player: accounts.accounts.find((a) => a.id === accounts.selected)?.name, offline: false };
+    },
+    kill_game: () => endRun(String(args!.runId), true),
     local_resource_toggle: () => {
       const f = String(args!.filename);
       return args!.enabled ? f.replace(/\.disabled$/, "") : `${f}.disabled`;
@@ -281,7 +366,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     install_update: () => {
       throw "浏览器预览模式不能在应用内更新";
     },
-    account_skin: () => null,
+    account_skin: () => mockSkins.get(String(args!.id)) ?? null,
     probe_mirrors: () => [{ source: "official", millis: 812 }, { source: "bmclapi", millis: 96 }],
     get_version_manifest: () => manifest,
     list_installed_versions: () => installed,
@@ -292,6 +377,18 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       if (!a) throw "找不到这个离线账号";
       a.name = String(args!.name).trim();
       return a;
+    },
+    skin_file_preview: mockSkinPreview,
+    account_skin_upload: async () => {
+      const { dataUrl, sha1 } = await mockSkinPreview();
+      if (args!.sha1 !== sha1) throw JSON.stringify({ i18n: "err.skin.changed" });
+      const skin = { dataUrl, slim: Boolean(args!.slim) };
+      mockSkins.set(String(args!.id), skin);
+      return skin;
+    },
+    account_skin_reset: () => {
+      mockSkins.delete(String(args!.id));
+      return null;
     },
     list_java: () => [
       { path: "C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\java.exe", major: 21, version: "21.0.4", arch: "x86_64", vendor: "Eclipse Adoptium" },
@@ -350,14 +447,69 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       { filename: "sodium-fabric-0.8.13.jar", report: { status: "ok", problems: [], notes: ["已核对 75 个必需的 Mixin 注入点"] } },
       { filename: "old-mod.jar.disabled", report: { status: "problem", problems: ["需要 Minecraft [1.20,1.21)，当前是 1.21.1"], notes: [] } },
     ],
+    mod_health: () => mockHealth(String(args!.versionId)),
+    mod_fix_plan: () => {
+      if (mockHealth(String(args!.versionId)).pending) throw JSON.stringify({ i18n: "err.resource.pending" });
+      const files = args!.filenames as string[];
+      const known = files.includes("guide.jar") && !location.search.includes("mockUnknown");
+      return {
+        items: known ? [{ source: "modrinth", projectId: "library", title: "Library", versionId: "1", versionNumber: "1.0",
+          file: { url: "", filename: "library.jar", size: 130000, sha1: null }, requiredBy: "Guide", replaces: [], roots: files,
+          compat: null, note: null, alternative: null, incompatible: [], unresolved: [] }] : [],
+        alreadyInstalled: [], unresolved: [], optional: [], incompatible: [], unknownFiles: known ? [] : files, dependenciesOnly: true,
+      };
+    },
     modpack_versions: () => [
       { source: "modrinth", id: "fo1", projectId: "1KVo5zza", name: "6.5.0", versionNumber: "6.5.0", gameVersions: ["1.21.1"], loaders: ["fabric"], published: "2026-10-20T00:00:00Z", releaseType: "release", file: { url: "", filename: "Fabulously.Optimized-6.5.0.mrpack", sha1: null, size: 31000 }, dependencies: [] },
       { source: "modrinth", id: "fo0", projectId: "1KVo5zza", name: "6.4.1", versionNumber: "6.4.1", gameVersions: ["1.21"], loaders: ["fabric"], published: "2026-08-02T00:00:00Z", releaseType: "beta", file: { url: "", filename: "Fabulously.Optimized-6.4.1.mrpack", sha1: null, size: 30500 }, dependencies: [] },
     ],
-    modpack_preview: () => ({
-      suggestedName: "Fabulously Optimized-6.5.0",
-      info: { format: "modrinth", name: "Fabulously Optimized", version: "6.5.0", author: "", summary: "Improve your graphics and performance with this simple modpack.", mc: "1.21.1", loader: "fabric", loaderVersion: "0.19.3", fileCount: 50, overrideCount: 63, minMemoryMb: null, jvmArgs: [], gameArgs: [], warnings: [] },
-    }),
+    modpack_preview: () => {
+      const old = /old\.zip|6\.4\.1/.test(String(args!.path));
+      const version = old ? "6.4.1" : "6.5.0";
+      const warnings = args!.path === "update.zip" ? [JSON.stringify({ i18n: "err.modpack.optifine" })] : [];
+      return { suggestedName: `Fabulously Optimized-${version}`,
+        info: { format: "modrinth", name: "Fabulously Optimized", version, author: "", summary: "Improve your graphics and performance with this simple modpack.", mc: old ? "1.21" : "1.21.1", loader: "fabric", loaderVersion: "0.19.3", fileCount: 50, overrideCount: 63, minMemoryMb: null, jvmArgs: [], gameArgs: [], warnings } };
+    },
+    modpack_download: () => (args!.version as ResourceVersion).file!.filename,
+    modpack_import: () => {
+      const id = String(args!.name), origin = args!.origin as PackPlatform | undefined;
+      const version = origin?.versionId === "fo0" ? "6.4.1" : "6.5.0";
+      packs.set(id, { format: "Modrinth", name: "Fabulously Optimized", version, baseline: true, ...origin });
+      const mc = version === "6.4.1" ? "1.21" : "1.21.1";
+      installed.push({ ...installed[0], id, modpack: "Fabulously Optimized", mcVersion: mc, inheritsFrom: mc, playTimeSecs: 0, lastPlayed: null });
+      return id;
+    },
+    modpack_updates: () => {
+      const current = packs.get(String(args!.versionId))?.versionId;
+      const items = table.modpack_versions() as ResourceVersion[];
+      const versions = current === "fo1" ? [] : items.filter(v => v.id !== current);
+      return { versions, recommended: versions[0]?.id ?? null, currentMissing: !items.some(v => v.id === current),
+        changelogs: { fo1: "https://modrinth.com/modpack/1KVo5zza/version/fo1" } };
+    },
+    modpack_link: () => {
+      const id = String(args!.versionId), v = args!.version as ResourceVersion | undefined;
+      const pack = packs.get(id)!;
+      const current = installed.find(item => item.id === id)!;
+      if (v && (!v.gameVersions.includes(current.mcVersion!) || !v.loaders.includes(current.loader!))) throw JSON.stringify({ i18n: "err.modpack.mismatch" });
+      packs.set(id, { ...pack, baseline: true, version: v?.versionNumber ?? pack.version, source: v?.source, projectId: v?.projectId, versionId: v?.id });
+    },
+    modpack_update: async () => {
+      await new Promise(r => setTimeout(r, 1800));
+      const id = String(args!.versionId), pack = packs.get(id)!, v = args!.version as ResourceVersion | undefined;
+      if (!!v === !!args!.path) throw JSON.stringify({ i18n: "err.modpack.link" });
+      const origin = v ? { source: v.source, projectId: v.projectId, versionId: v.id } : undefined;
+      const warnings = v ? [] : (table.modpack_preview() as import("./types").ModpackPreview).info.warnings;
+      const current = installed.find(v => v.id === id)!;
+      if (!pack?.baseline) throw JSON.stringify({ i18n: "err.modpack.link" });
+      let backup = `${id} (${pack.version})`;
+      for (let n = 2; packs.has(backup); n++) backup = `${id} (${pack.version}) (${n})`;
+      installed.push({ ...current, id: backup });
+      packs.set(backup, pack);
+      packs.set(id, { name: pack.name, version: "6.5.0", format: "Modrinth", baseline: true, ...origin });
+      current.mcVersion = current.inheritsFrom = "1.21.1";
+      return { oldVersion: pack.version, newVersion: "6.5.0", backup, copied: 238, replaced: ["config/video.json"], conflicts: ["config/keymap.toml"],
+        duplicates: ["mods/extra.jar"], incompatible: ["mods/old.jar"], disabled: ["mods/chat.jar"], restored: ["mods/map.jar"], warnings };
+    },
     export_candidates: () => [
       { name: "config", isDir: true, defaultOn: true },
       { name: "mods", isDir: true, defaultOn: true },
@@ -427,5 +579,19 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     microsoft_login_start: () => ({ userCode: "GODBBS42", verificationUri: "https://www.microsoft.com/link", expiresIn: 900, interval: 5 }),
     microsoft_login_finish: () => new Promise(() => {}),
   };
+  if (healthPreview && args?.kind === "mod") {
+    const list = mockLocal.get(`${args.versionId}:mod`);
+    if (list && cmd === "resource_install") {
+      for (const item of (args.plan as import("./types").InstallPlan).items) {
+        list.push({ filename: item.file.filename, title: item.title, enabled: true, version: item.versionNumber, size: item.file.size, slug: null, projectId: item.projectId });
+      }
+    }
+    const index = list?.findIndex((m) => m.filename === args.filename) ?? -1;
+    if (list && index >= 0 && cmd === "local_resource_delete") list.splice(index, 1);
+    if (list && index >= 0 && cmd === "local_resource_toggle") {
+      list[index] = { ...list[index], enabled: Boolean(args.enabled), filename: table.local_resource_toggle() as string };
+    }
+    if (list && cmd === "local_resources") return list.map((m) => ({ ...m })) as T;
+  }
   return (table[cmd] ?? unsupported)() as T;
 }

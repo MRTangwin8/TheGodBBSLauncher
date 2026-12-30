@@ -94,7 +94,9 @@ fn reads_mcbbs_packmeta_with_launch_info() {
     assert_eq!(p.info.min_memory_mb, Some(4096));
     assert_eq!(p.info.jvm_args, ["-XX:+UseG1GC"]);
     assert_eq!(p.info.file_count, 0, "addon 文件已经在 overrides 里");
-    assert!(p.info.warnings[0].contains("OptiFine"));
+    let warning: serde_json::Value = serde_json::from_str(&p.info.warnings[0]).unwrap();
+    assert_eq!(warning["i18n"], "err.modpack.optifine");
+    assert!(warning["text"].as_str().unwrap().contains("OptiFine"));
 }
 
 #[test]
@@ -126,6 +128,14 @@ async fn mcbbs_export_roundtrip() {
         let p = game.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, data).unwrap();
+    }
+    for name in ["versions", "libraries", "assets", ".godbbs-staging"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    assert!(candidates(dir.path(), "pack").is_empty());
+    std::fs::create_dir_all(game.join("config/nested")).unwrap();
+    for name in [".modpack-files.json", ".modpack-pending.json", "godbbs.json"] {
+        std::fs::write(game.join("config/nested").join(name), "internal").unwrap();
     }
     let c = candidates(&game, "pack");
     let names: Vec<&str> = c.iter().map(|e| e.name.as_str()).collect();

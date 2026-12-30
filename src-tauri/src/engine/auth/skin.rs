@@ -1,7 +1,9 @@
 //! 读取玩家皮肤：会话服务器的档案里 textures 属性是 base64 的 JSON，里面有皮肤地址和模型（slim / 默认）。
 //! 正版走 Mojang 会话服务器，外置登录走认证服务器自己的 sessionserver。
 
-use std::path::Path;
+pub mod change;
+
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -9,7 +11,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::{Error, Result};
+use crate::engine::{fsutil, Error, Result};
 
 const MOJANG_SESSION: &str = "https://sessionserver.mojang.com/session/minecraft/profile";
 /// 缓存多久后重新拉取
@@ -53,7 +55,7 @@ async fn download(client: &reqwest::Client, api_root: Option<&str>, uuid: &str) 
     }
     let profile: Value = resp.error_for_status()?.json().await?;
     let Some((url, slim)) = parse_textures(&profile) else { return Ok(None) };
-    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+    let bytes = client.get(&url).header(reqwest::header::ACCEPT_ENCODING, "identity").send().await?.error_for_status()?.bytes().await?;
     if !bytes.starts_with(b"\x89PNG") {
         return Err(Error::Other("皮肤文件不是 PNG".into()));
     }
@@ -64,14 +66,43 @@ fn to_skin(bytes: &[u8], slim: bool) -> Skin {
     Skin { data_url: format!("data:image/png;base64,{}", B64.encode(bytes)), slim }
 }
 
+fn safe_uuid(uuid: &str) -> String {
+    uuid.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+fn paths(cache_dir: &Path, uuid: &str) -> (PathBuf, PathBuf) {
+    let safe = safe_uuid(uuid);
+    (cache_dir.join(format!("{safe}.png")), cache_dir.join(format!("{safe}.json")))
+}
+
+fn save(cache_dir: &Path, uuid: &str, bytes: &[u8], slim: bool) -> Skin {
+    let (png, meta) = paths(cache_dir, uuid);
+    // 模型信息最后写入，避免中断后把旧模型配给新图片。
+    let write = || -> Result<()> {
+        match std::fs::remove_file(&meta) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        fsutil::write_atomic(&png, bytes)?;
+        fsutil::write_atomic(&meta, serde_json::to_vec(&CacheMeta { slim })?)?;
+        Ok(())
+    };
+    if write().is_err() { clear(cache_dir, uuid); }
+    to_skin(bytes, slim)
+}
+
+fn clear(cache_dir: &Path, uuid: &str) {
+    let (png, meta) = paths(cache_dir, uuid);
+    let _ = std::fs::remove_file(meta);
+    let _ = std::fs::remove_file(png);
+}
+
 /// 取皮肤：缓存新鲜就直接用；否则联网拉取，失败时退回旧缓存
 pub async fn fetch(client: &reqwest::Client, cache_dir: &Path, api_root: Option<&str>, uuid: &str) -> Result<Option<Skin>> {
-    let safe: String = uuid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let png = cache_dir.join(format!("{safe}.png"));
-    let meta = cache_dir.join(format!("{safe}.json"));
+    let (png, meta) = paths(cache_dir, uuid);
     let cached = || -> Option<Skin> {
         let bytes = std::fs::read(&png).ok()?;
-        let m: CacheMeta = serde_json::from_str(&std::fs::read_to_string(&meta).ok()?).ok()?;
+        let m: CacheMeta = fsutil::read_json(&meta)?;
         Some(to_skin(&bytes, m.slim))
     };
     let fresh = png.metadata().and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age < CACHE_TTL);
@@ -80,13 +111,8 @@ pub async fn fetch(client: &reqwest::Client, cache_dir: &Path, api_root: Option<
             return Ok(Some(s));
         }
     }
-    match download(client, api_root, &safe).await {
-        Ok(Some((bytes, slim))) => {
-            std::fs::create_dir_all(cache_dir)?;
-            std::fs::write(&png, &bytes)?;
-            std::fs::write(&meta, serde_json::to_string(&CacheMeta { slim })?)?;
-            Ok(Some(to_skin(&bytes, slim)))
-        }
+    match download(client, api_root, &safe_uuid(uuid)).await {
+        Ok(Some((bytes, slim))) => Ok(Some(save(cache_dir, uuid, &bytes, slim))),
         Ok(None) => Ok(None),
         Err(e) => cached().map(Some).ok_or(e),
     }

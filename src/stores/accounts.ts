@@ -18,9 +18,9 @@ export const useAccountsStore = defineStore("accounts", () => {
     if (a.kind === "offline" || a.id in skins.value || loading.has(a.id)) return;
     loading.add(a.id);
     try {
-      skins.value[a.id] = await api.accountSkin(a.id);
-    } catch {
-      skins.value[a.id] = null;
+      const skin = await api.accountSkin(a.id).catch(() => null);
+      // 等待期间换肤或恢复默认的结果优先，包括显式写入的 null。
+      if (!(a.id in skins.value)) skins.value[a.id] = skin;
     } finally {
       loading.delete(a.id);
     }

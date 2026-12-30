@@ -10,11 +10,13 @@ import { setupI18n, t } from "./i18n";
 import { ask } from "./utils";
 import ProgressFloat from "./components/ProgressFloat.vue";
 import ModpackImportDialog from "./components/ModpackImportDialog.vue";
+import ModpackReportDialog from "./components/ModpackReportDialog.vue";
 import DropInstallDialog from "./components/DropInstallDialog.vue";
 import ThemeImportDialog from "./components/ThemeImportDialog.vue";
 import UpdateDialog from "./components/UpdateDialog.vue";
 import OnboardingDialog from "./components/OnboardingDialog.vue";
 import TextDialog from "./components/TextDialog.vue";
+import ModHealthDialog from "./components/ModHealthDialog.vue";
 import CrashNotice from "./components/CrashNotice.vue";
 import { checkForUpdate, pendingUpdate, skipUpdate } from "./update";
 import { loadAnnouncements } from "./announcements";
@@ -54,7 +56,7 @@ function onKey(e: KeyboardEvent) {
   if (settings.settings?.buttons?.launchShortcut === false) return;
   const el = e.target;
   if (el instanceof HTMLElement && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName))) return;
-  if (document.querySelector('[role="dialog"], .mask')) return;
+  if (document.querySelector('[role="dialog"], dialog[open], .mask')) return;
   if (launcher.runningRun.value || launcher.game.launching) return;
   e.preventDefault();
   launcher.launch();
@@ -117,9 +119,11 @@ onMounted(() => {
   <ProgressFloat />
   <CrashNotice />
   <TextDialog />
+  <ModHealthDialog />
   <DropInstallDialog v-if="dropPaths.length && !pendingThemeImport" :key="batch" :paths="dropPaths" :selected="launcher.selected.value"
     @busy="dropBusy = $event" @pack="importPack" @close="dropPaths = []" />
   <ModpackImportDialog v-if="modpack.importPath" :key="modpack.importPath" :path="modpack.importPath" @close="modpack.importPath = null" />
+  <ModpackReportDialog v-if="modpack.reports.length" :key="modpack.reports[0].backup" :report="modpack.reports[0]" @close="modpack.reports.shift()" />
   <ThemeImportDialog v-if="pendingThemeImport" :key="pendingThemeImport" :path="pendingThemeImport" @close="pendingThemeImport = null" />
   <OnboardingDialog v-if="settings.settings && !settings.settings.onboarded && !onboardClosed" @close="onboardClosed = true" />
   <UpdateDialog v-if="pendingUpdate && settings.settings?.onboarded" :info="pendingUpdate" @close="pendingUpdate = null" @skip="skipUpdate" />

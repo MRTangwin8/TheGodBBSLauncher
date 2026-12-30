@@ -41,35 +41,56 @@ pub struct RunningGame {
 enum Use {
     Launch,
     Maintenance,
+    Write,
+    Exclusive,
 }
 
 #[derive(Default)]
-struct DirectoryUses(std::sync::Mutex<HashMap<PathBuf, (Use, usize)>>);
+struct DirectoryUses(std::sync::Mutex<HashMap<PathBuf, Vec<Use>>>);
 
 struct DirectoryGuard {
     uses: Arc<DirectoryUses>,
     dir: PathBuf,
+    kind: Use,
 }
 
 impl DirectoryUses {
     fn enter(self: &Arc<Self>, dir: &std::path::Path, kind: Use) -> Option<DirectoryGuard> {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        // 更新开始前临时目录还不存在，先规范父目录，建好后启动请求也能命中同一把锁。
+        let dir = dir.canonicalize().unwrap_or_else(|_| match (dir.parent().and_then(|p| p.canonicalize().ok()), dir.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => dir.to_owned(),
+        });
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (active, count) = entries.entry(dir.clone()).or_insert((kind, 0));
-        if *active != kind {
+        let active = entries.entry(dir.clone()).or_default();
+        if active.iter().any(|&other| other == Use::Exclusive || kind == Use::Exclusive
+            || (other != kind && other != Use::Write && kind != Use::Write)) {
             return None;
         }
-        *count += 1;
-        Some(DirectoryGuard { uses: self.clone(), dir })
+        active.push(kind);
+        Some(DirectoryGuard { uses: self.clone(), dir, kind })
+    }
+}
+
+impl DirectoryGuard {
+    // 交换整个目录时，连其他维护任务也不能同时写入。
+    fn exclusive(mut self, busy: crate::engine::Error) -> crate::engine::Result<Self> {
+        {
+            let mut entries = self.uses.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some([kind]) = entries.get_mut(&self.dir).map(Vec::as_mut_slice) else { return Err(busy) };
+            *kind = Use::Exclusive;
+            self.kind = Use::Exclusive;
+        }
+        Ok(self)
     }
 }
 
 impl Drop for DirectoryGuard {
     fn drop(&mut self) {
         let mut entries = self.uses.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, count)) = entries.get_mut(&self.dir) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(active) = entries.get_mut(&self.dir) {
+            if let Some(i) = active.iter().position(|&k| k == self.kind) { active.swap_remove(i); }
+            if active.is_empty() {
                 entries.remove(&self.dir);
             }
         }
@@ -141,7 +162,7 @@ impl JobGuard<'_> {
         let r = cancel::scope(self.token.clone(), fut).await;
         match r {
             // 已经进入换文件阶段，晚到的取消不能盖掉回滚结果和旧文件位置。
-            Err(crate::engine::Error::Coded { key: "resource.swap" | "resource.rollback", .. }) => r,
+            Err(crate::engine::Error::Coded { key: "resource.swap" | "resource.rollback" | "install.renameStuck", .. }) => r,
             Err(_) if self.token.is_cancelled() => Err(cancel::error()),
             r => r,
         }
@@ -197,6 +218,19 @@ impl AppState {
             closing: AtomicBool::new(false),
             directory_uses: Arc::default(),
         }
+    }
+
+    fn writing(&self, dir: &std::path::Path) -> crate::engine::Result<DirectoryGuard> {
+        self.directory_uses.enter(dir, Use::Write).ok_or_else(modpack::busy)
+    }
+
+    fn writing_instance(&self, game: &crate::engine::install::GameDir, id: &str, isolate: bool) -> crate::engine::Result<(PathBuf, DirectoryGuard)> {
+        if !crate::engine::safepath::name_ok(id) { return Err(crate::engine::Error::VersionNotFound(id.into())); }
+        // 两次改名之间配置暂时不存在，先挡住交换，避免误判为共享目录。
+        let guard = self.writing(&game.versions().join(id))?;
+        let dir = crate::engine::instance::game_dir(game, id, isolate);
+        let guard = if dir == game.root { self.writing(&dir)? } else { guard };
+        Ok((dir, guard))
     }
 
     fn launching(&self, dir: &std::path::Path) -> crate::engine::Result<DirectoryGuard> {
@@ -267,7 +301,7 @@ impl AppState {
 mod tests {
     use super::*;
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    pub(super) fn test_state(dir: &std::path::Path) -> AppState {
         let vault = crate::engine::auth::vault::Vault::from_key(&[0; 32]);
         let accounts = AccountStore::load(dir.join("accounts.json"), vault);
         AppState::new(Settings::default(), dir.join("settings.json"), dir.to_owned(), accounts)
@@ -294,6 +328,50 @@ mod tests {
         assert!(state.launching(dir).is_err());
         drop(b);
         assert!(state.launching(dir).is_ok());
+        let future = dir.join("new-pack");
+        let exclusive = state.maintain(&future, busy()).await.unwrap().exclusive(busy()).unwrap();
+        std::fs::create_dir(&future).unwrap();
+        assert!(state.launching(&future).is_err());
+        assert!(state.maintain(&future, busy()).await.is_err());
+        drop(exclusive);
+        assert!(state.launching(&future).is_ok());
+    }
+
+    #[tokio::test]
+    async fn writers_share_launch_and_maintenance_but_block_exchange_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let state = test_state(dir);
+        let write = state.writing(dir).unwrap();
+        let launch = state.launching(dir).unwrap();
+        assert!(state.writing(dir).is_ok());
+        assert!(state.maintain(dir, modpack::busy()).await.is_err());
+        drop(launch);
+        let maintenance = state.maintain(dir, modpack::busy()).await.unwrap();
+        assert!(state.writing(dir).is_ok());
+        assert!(maintenance.exclusive(modpack::busy()).is_err());
+        drop(write);
+        let _exclusive = state.maintain(dir, modpack::busy()).await.unwrap().exclusive(modpack::busy()).unwrap();
+        assert!(state.writing(dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn export_and_resources_lock_the_actual_game_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = crate::engine::install::GameDir::new(tmp.path());
+        let state = test_state(tmp.path());
+        let dir = game.versions().join("Pack");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, shared) = state.writing_instance(&game, "Pack", false).unwrap();
+        assert!(state.maintain(&game.root, modpack::busy()).await.unwrap().exclusive(modpack::busy()).is_err());
+        drop(shared);
+        std::fs::write(dir.join("godbbs.json"), r#"{"isolated":true}"#).unwrap();
+        let (_, isolated) = state.writing_instance(&game, "Pack", false).unwrap();
+        assert!(state.maintain(&dir, modpack::busy()).await.unwrap().exclusive(modpack::busy()).is_err());
+        drop(isolated);
+        let _exclusive = state.maintain(&dir, modpack::busy()).await.unwrap().exclusive(modpack::busy()).unwrap();
+        std::fs::rename(dir, game.versions().join("Backup")).unwrap();
+        assert!(state.writing_instance(&game, "Pack", false).is_err());
     }
 
     #[tokio::test]
@@ -309,6 +387,8 @@ mod tests {
         let error = crate::engine::Error::coded("resource.rollback", &[], "旧文件在 old");
         let result = job.run(async { Err::<(), _>(error) }).await;
         assert_eq!(result.unwrap_err().to_string(), "旧文件在 old");
+        let error = crate::engine::Error::coded("install.renameStuck", &[], "旧实例在 Backup");
+        assert_eq!(job.run(async { Err::<(), _>(error) }).await.unwrap_err().to_string(), "旧实例在 Backup");
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import { api } from "../api";
 import type { LoaderKind, LoaderVersion, OptiFineVersion } from "../api/types";
 import { useVersionsStore } from "../stores/versions";
-import { defaultVersionName, loaderLabel } from "../utils";
+import { defaultVersionName, loaderLabel, reservedVersionName } from "../utils";
 import { errText, t } from "../i18n";
 
 const props = defineProps<{ mc: string }>();
@@ -105,6 +105,7 @@ const nameError = computed(() => {
   const n = name.value.trim();
   if (!kind.value) return null;
   if (!n) return t("install.nameEmpty");
+  if (reservedVersionName(n)) return t("err.install.reserved", { name: n });
   if (/[\\/:*?"<>|]/.test(n)) return t("install.nameChars", { chars: '\\ / : * ? " < > |' });
   if (versions.installed.some((v) => v.id === n)) return t("install.nameTaken");
   return null;

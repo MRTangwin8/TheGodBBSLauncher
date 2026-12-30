@@ -14,7 +14,7 @@ use crate::engine::{cancel, safepath, Error, Result};
 static SWAP: Mutex<()> = Mutex::const_new(());
 
 // 下载器按目标名续传 .part，同一个缓存文件不能有两个写入者。
-pub(super) async fn cache_locks(mut paths: Vec<PathBuf>) -> Result<Vec<OwnedMutexGuard<()>>> {
+pub(crate) async fn cache_locks(mut paths: Vec<PathBuf>) -> Result<Vec<OwnedMutexGuard<()>>> {
     type Locks = HashMap<PathBuf, Weak<Mutex<()>>>;
     static LOCKS: LazyLock<std::sync::Mutex<Locks>> = LazyLock::new(Default::default);
     #[cfg(windows)]
@@ -44,7 +44,7 @@ pub(super) async fn cache_locks(mut paths: Vec<PathBuf>) -> Result<Vec<OwnedMute
     Ok(guards)
 }
 
-pub(super) fn check_cache_path(cache: &Path, path: &Path) -> Result<()> {
+pub(crate) fn check_cache_path(cache: &Path, path: &Path) -> Result<()> {
     safepath::no_links(cache, path)?;
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
@@ -390,7 +390,13 @@ where
     safepath::no_links(root, &stage.path.join("old"))?;
     let changes = changes(dir, plan, &stage).await?;
     cancel::check()?;
-    let guard = if replacing || !changes.old.is_empty() { Some(maintain(true).await?) } else { None };
+    // 确认清单后可能又装了同名文件，补前置不能覆盖后来出现的文件。
+    if plan.dependencies_only {
+        if let Some(name) = changes.old.first() {
+            return Err(Error::coded("resource.exists", &[("name", name)], format!("文件「{name}」已经存在，请先处理重名文件")));
+        }
+    }
+    let guard = if plan.dependencies_only || replacing || !changes.old.is_empty() { Some(maintain(true).await?) } else { None };
     let token = cancel::current();
     let dir = dir.to_owned();
     let backup = stage.path.join("old");
@@ -456,6 +462,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dependency_repair_cannot_overwrite_a_later_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mods");
+        fs::create_dir(&dir).unwrap();
+        let mut dep = item("lib.jar", &[]);
+        dep.file.url = serve_once().await;
+        let plan = InstallPlan { items: vec![dep], dependencies_only: true, ..Default::default() };
+        fs::write(dir.join("lib.jar"), b"user version").unwrap();
+        assert!(execute(&downloader(), &dir, &plan, None, Arc::new(|_| {})).await.is_err());
+        assert_eq!(fs::read(dir.join("lib.jar")).unwrap(), b"user version");
+    }
+
+    #[tokio::test]
     async fn prefetch_reports_the_batch_and_does_not_check_failed_files() {
         let temp = tempfile::tempdir().unwrap();
         let c = checker(temp.path().to_owned());
@@ -468,7 +487,7 @@ mod tests {
             let last = last.clone();
             move |p| *last.lock().unwrap() = p
         });
-        let checks = super::super::check_files(&c, &[&good, &bad], progress).await.unwrap();
+        let checks = super::super::check_files(&c, &[&good, &bad], progress, false).await.unwrap();
         let p = last.lock().unwrap();
         assert_eq!((p.total_files, p.finished_files, p.failed_files), (2, 1, 1));
         assert_eq!(fs::read(cache_path(&c.cache_dir, &good)).unwrap(), b"hello");

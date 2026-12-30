@@ -43,6 +43,28 @@ async fn file_downloads_ask_for_uncompressed_bytes() {
     assert!(server.await.unwrap()[0].contains("accept-encoding: identity"));
 }
 
+#[tokio::test]
+async fn pending_records_only_real_downloads_even_before_retry() {
+    use crate::engine::modpack::{pending, update::RECORD, PackFile};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let (url, server) = server(vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"]).await;
+    let d = downloader();
+    let item = |path: &str, url| PackFile { path: path.into(), url, sha1: None, size: 0 };
+    let files = [item("a", url), item("b", "http://127.0.0.1:1/b".into())];
+    let record = dir.join(RECORD);
+    std::fs::write(&record, r#"{"files":{"a":{"source":"download"},"b":{"source":"download"}}}"#).unwrap();
+    pending::save(dir, &files).unwrap();
+    assert!(pending::resume(&d, dir, Arc::new(|_| {})).await.is_err());
+    server.await.unwrap();
+    std::fs::write(dir.join("a"), "edited").unwrap();
+    std::fs::write(dir.join("b"), "manual").unwrap();
+    pending::resume(&d, dir, Arc::new(|_| {})).await.unwrap();
+    let base: serde_json::Value = crate::engine::fsutil::read_json_strict(&record).unwrap();
+    assert_eq!(base["files"]["a"]["sha1"], "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+    assert!(base["files"]["b"]["sha1"].is_null());
+}
+
 fn task(url: String, path: PathBuf) -> DownloadTask {
     DownloadTask { url, path, sha1: None, size: Some(5) }
 }

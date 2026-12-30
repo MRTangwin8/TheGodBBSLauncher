@@ -7,13 +7,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::compat::{check_jar, mod_ids, CompatReport, CompatStatus, GameEnv, RuntimeJar};
-use super::{best_version, local, DepKind, ResFile, ResourceApi, ResourceKind, ResourceSource, ResourceVersion};
+use super::{best_version, health, local, DepKind, ResFile, ResourceApi, ResourceKind, ResourceSource, ResourceVersion};
 use crate::engine::download::{DownloadTask, Downloader, ProgressFn};
 use crate::engine::loader::LoaderKind;
 use crate::engine::{cancel, Error, Result};
 
 pub(super) mod transaction;
 pub use transaction::{execute, execute_guarded};
+pub(crate) use transaction::{cache_locks, check_cache_path};
 
 /// 安装到哪里、按什么条件挑前置版本
 #[derive(Debug, Clone)]
@@ -77,10 +78,10 @@ pub fn cache_path(cache_dir: &std::path::Path, file: &ResFile) -> PathBuf {
     cache_dir.join(uuid::Uuid::new_v4().simple().to_string())
 }
 
-type Checked = (CompatReport, Vec<String>);
+type Checked = (CompatReport, Vec<String>, Vec<health::Mod>);
 
 fn unknown() -> Checked {
-    (CompatReport { status: CompatStatus::Unknown, problems: vec![], notes: vec!["下载失败，没能检查兼容性".into()] }, vec![])
+    (CompatReport { status: CompatStatus::Unknown, problems: vec![], notes: vec!["下载失败，没能检查兼容性".into()] }, vec![], vec![])
 }
 
 struct CheckFile {
@@ -97,7 +98,7 @@ impl Drop for CheckFile {
     }
 }
 
-async fn check_files(c: &Checker, files: &[&ResFile], progress: ProgressFn) -> Result<Vec<Checked>> {
+async fn check_files(c: &Checker, files: &[&ResFile], progress: ProgressFn, repair: bool) -> Result<Vec<Checked>> {
     let mut tasks = Vec::new();
     let mut paths = Vec::new();
     for file in files {
@@ -111,6 +112,9 @@ async fn check_files(c: &Checker, files: &[&ResFile], progress: ProgressFn) -> R
     let _locks = transaction::cache_locks(tasks.iter().map(|t| t.path.clone()).collect()).await?;
     let report = c.downloader.download_all(tasks, progress).await;
     cancel::check()?;
+    if repair && !report.failed.is_empty() {
+        return Err(Error::coded("resource.precheck", &[], "前置模组下载失败，无法预检，请重试"));
+    }
     // 失败时缓存里可能还有校验没过的旧文件；这轮不读它，正式安装时再试。
     let failed: HashSet<_> = report.failed.into_iter().map(|f| f.path).collect();
     let mut results = Vec::new();
@@ -122,7 +126,9 @@ async fn check_files(c: &Checker, files: &[&ResFile], progress: ProgressFn) -> R
         }
         let (env, rt) = (c.env.clone(), c.runtime.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            (check_jar(&file.path, &env, rt.as_deref()), mod_ids(&file.path))
+            let mods = if repair { health::top_mods(&file.path, &env).unwrap_or_default() } else { vec![] };
+            let ids = if repair { mods.iter().map(|m| m.id.clone()).collect() } else { mod_ids(&file.path) };
+            (check_jar(&file.path, &env, rt.as_deref()), ids, mods)
         }).await.unwrap_or_else(|_| unknown());
         results.push(checked);
     }
@@ -130,19 +136,28 @@ async fn check_files(c: &Checker, files: &[&ResFile], progress: ProgressFn) -> R
     Ok(results)
 }
 
-async fn check_file(c: &Checker, file: &ResFile) -> Result<Checked> {
-    Ok(check_files(c, &[file], Arc::new(|_| {})).await?.pop().unwrap_or_else(unknown))
+async fn check_file(c: &Checker, file: &ResFile, repair: Option<&Repair>) -> Result<Checked> {
+    let progress = repair.map(|r| r.progress.clone()).unwrap_or_else(|| Arc::new(|_| {}));
+    Ok(check_files(c, &[file], progress, repair.is_some()).await?.pop().unwrap_or_else(unknown))
 }
 
 /// 同一个项目里找第一个能通过检查的版本（新的在前，测试版也算），最多试 6 个
-async fn find_compatible(api: &ResourceApi, c: &Checker, target: &Target, source: ResourceSource, project_id: &str, exclude: &str) -> Option<(ResourceVersion, CompatReport, Vec<String>)> {
-    let list = metadata(api.versions(source, project_id, ResourceKind::Mod, target.game_version.as_deref(), target.loader)).await.ok()?.ok()?;
-    for v in list.iter().filter(|v| v.id != exclude && v.file.is_some()).take(6) {
+async fn find_compatible(api: &ResourceApi, c: &Checker, target: &Target, original: &ResourceVersion, repair: Option<&Repair>, rejected: &[String]) -> Option<(ResourceVersion, Checked)> {
+    let list = metadata(api.versions(original.source, &original.project_id, ResourceKind::Mod, target.game_version.as_deref(), target.loader)).await.ok()?.ok()?;
+    try_versions(c, list, original, repair, rejected).await
+}
+
+async fn try_versions(c: &Checker, mut list: Vec<ResourceVersion>, original: &ResourceVersion, repair: Option<&Repair>, rejected: &[String]) -> Option<(ResourceVersion, Checked)> {
+    if repair.is_some() { list.sort_by(|a, b| b.published.cmp(&a.published)); }
+    for v in list.into_iter().filter(|v| v.id != original.id && v.project_id == original.project_id && v.file.is_some()).take(6) {
         cancel::check().ok()?;
-        let (report, ids) = check_file(c, v.file.as_ref()?).await.ok()?;
-        if report.status == CompatStatus::Ok {
-            return Some((v.clone(), report, ids));
+        let Ok(checked) = check_file(c, v.file.as_ref()?, repair).await else { continue };
+        if checked.0.status != CompatStatus::Ok { continue; }
+        if let Some(r) = repair {
+            let fits = r.local.constraints.matches(&checked.2);
+            if fits == Some(false) || (!rejected.is_empty() && (fits.is_none() || !checked.1.iter().any(|id| rejected.contains(id)))) { continue; }
         }
+        return Some((v, checked));
     }
     None
 }
@@ -167,6 +182,10 @@ pub struct InstallPlan {
     pub optional: Vec<String>,
     /// 已安装且与新模组冲突的
     pub incompatible: Vec<String>,
+    #[serde(default)]
+    pub unknown_files: Vec<String>,
+    #[serde(default)]
+    pub dependencies_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -185,7 +204,7 @@ struct Root {
 }
 
 pub async fn plan(api: &ResourceApi, target: &Target, root: ResourceVersion, checker: Option<&Checker>) -> Result<InstallPlan> {
-    plan_roots(api, target, vec![Root { resource: root, old: vec![], disabled: false, checked: None }], checker).await
+    plan_roots(api, target, vec![Root { resource: root, old: vec![], disabled: false, checked: None }], checker, None).await
 }
 
 fn merge_updates(target: &Target, updates: Vec<UpdateRoot>) -> Result<Vec<Root>> {
@@ -213,11 +232,89 @@ fn merge_updates(target: &Target, updates: Vec<UpdateRoot>) -> Result<Vec<Root>>
 pub async fn update_plan(api: &ResourceApi, target: &Target, updates: Vec<UpdateRoot>, checker: &Checker, progress: ProgressFn) -> Result<InstallPlan> {
     let mut roots = merge_updates(target, updates)?;
     let files: Vec<_> = roots.iter().filter_map(|r| r.resource.file.as_ref()).collect();
-    let checked = check_files(checker, &files, progress).await?;
+    let checked = check_files(checker, &files, progress, false).await?;
     for (root, result) in roots.iter_mut().zip(checked) {
         root.checked = Some(result);
     }
-    plan_roots(api, target, roots, Some(checker)).await
+    plan_roots(api, target, roots, Some(checker), None).await
+}
+
+struct Repair {
+    progress: ProgressFn,
+    local: RepairLocal,
+    candidates: HashMap<(ResourceSource, String), (Vec<String>, bool)>,
+}
+
+impl Repair {
+    fn deduplicate(&self, items: &mut Vec<PlanItem>) {
+        let candidate = |item: &PlanItem| self.candidates.get(&(item.source, item.project_id.clone()));
+        items.sort_by_key(|i| !candidate(i).is_some_and(|c| c.1));
+        let (mut hashes, mut ids) = (HashSet::new(), HashSet::new());
+        items.retain(|item| {
+            let hash = item.file.sha1.as_deref().filter(|h| !h.is_empty()).map(str::to_ascii_lowercase);
+            let primary = candidate(item).map(|c| c.0.as_slice()).unwrap_or_default();
+            if hash.as_ref().is_some_and(|h| hashes.contains(h)) || provided_by_installed(primary, &ids) { return false; }
+            hashes.extend(hash);
+            ids.extend(primary.iter().cloned());
+            true
+        });
+    }
+}
+
+#[derive(Default)]
+struct RepairLocal {
+    constraints: health::Constraints,
+    installed: Vec<local::LocalResource>,
+    provided: HashSet<String>,
+    filenames: HashSet<String>,
+}
+
+async fn repair_inputs(target: &Target, filenames: &[String], env: GameEnv) -> Result<(Vec<local::LocalResource>, RepairLocal)> {
+    let dir = target.dir.clone();
+    let token = cancel::current();
+    let local = tokio::task::spawn_blocking(move || {
+        let mut local = RepairLocal::default();
+        for file in local::scan(&dir, ResourceKind::Mod) {
+            if token.as_ref().is_some_and(|t| t.is_cancelled()) { break; }
+            // 不参与加载的文件也不能被同名下载覆盖。
+            local.filenames.insert(file.filename.to_ascii_lowercase());
+            if !file.enabled || !local::visible_mod(&file.filename, env.loader) { continue; }
+            let Ok(path) = local::safe_path(&dir, &file.filename) else { continue };
+            if let Some(mods) = health::top_mods(&path, &env) {
+                if mods.is_empty() { continue; }
+                for m in &mods {
+                    local.provided.insert(m.id.clone());
+                    local.provided.extend(m.aliases.iter().map(|(id, _)| id.clone()));
+                }
+                local.constraints.add(mods);
+            } else {
+                local.provided.extend(mod_ids(&path));
+            }
+            local.installed.push(file);
+        }
+        local
+    }).await.map_err(|_| Error::coded("resource.health", &[], "模组体检中断，请重试"))?;
+    cancel::check()?;
+    let names: HashSet<_> = filenames.iter().collect();
+    let roots = local.installed.iter().filter(|f| names.contains(&f.filename)).cloned().collect();
+    Ok((roots, local))
+}
+
+pub async fn fix_plan(api: &ResourceApi, target: &Target, filenames: &[String], checker: &Checker, progress: ProgressFn) -> Result<InstallPlan> {
+    let (files, local) = repair_inputs(target, filenames, checker.env.clone()).await?;
+    let found = metadata(local::current_versions(api, &target.dir, &files)).await??;
+    let repair = Repair { progress, local, candidates: HashMap::new() };
+    let unknown_files = filenames.iter().filter(|n| !found.contains_key(*n)).cloned().collect();
+    let roots = found.into_iter().map(|(name, resource)| Root { resource, old: vec![name], disabled: false, checked: None }).collect();
+    let mut plan = plan_roots(api, target, roots, Some(checker), Some(repair)).await?;
+    plan.unknown_files = unknown_files;
+    plan.dependencies_only = true;
+    Ok(plan)
+}
+
+fn only_dependencies(plan: &mut InstallPlan) {
+    plan.items.retain(|item| item.required_by.is_some());
+    for item in &mut plan.items { item.replaces.clear(); }
 }
 
 // 元数据请求没有下载器的取消监听，等平台响应时也要能停。
@@ -231,17 +328,23 @@ async fn metadata<T>(future: impl std::future::Future<Output = T>) -> Result<T> 
     }
 }
 
-async fn plan_roots(api: &ResourceApi, target: &Target, roots: Vec<Root>, checker: Option<&Checker>) -> Result<InstallPlan> {
+async fn plan_roots(api: &ResourceApi, target: &Target, roots: Vec<Root>, checker: Option<&Checker>, mut repair: Option<Repair>) -> Result<InstallPlan> {
     cancel::check()?;
-    let list = local::scan(&target.dir, target.kind);
+
     let mut groups: HashMap<ResourceSource, Vec<Root>> = HashMap::new();
     for root in roots {
         groups.entry(root.resource.source).or_default().push(root);
     }
-    let mut provided: HashSet<String> = HashSet::new();
-    if target.kind == ResourceKind::Mod && checker.is_some() {
-        provided = enabled_mod_ids(target, &list).await?;
-    }
+    let (list, provided) = if let Some(r) = &mut repair {
+        (std::mem::take(&mut r.local.installed), std::mem::take(&mut r.local.provided))
+    } else {
+        let mut list = local::scan(&target.dir, target.kind);
+        if target.kind == ResourceKind::Mod { list.retain(|r| local::visible_mod(&r.filename, target.loader)); }
+        let provided = if !groups.is_empty() && target.kind == ResourceKind::Mod && checker.is_some() {
+            enabled_mod_ids(target, &list).await?
+        } else { HashSet::new() };
+        (list, provided)
+    };
     let mut plan = InstallPlan::default();
     for source in [ResourceSource::Modrinth, ResourceSource::CurseForge] {
         cancel::check()?;
@@ -250,7 +353,11 @@ async fn plan_roots(api: &ResourceApi, target: &Target, roots: Vec<Root>, checke
             ResourceSource::Modrinth => metadata(local::installed_modrinth(&api.client, &target.dir, &list)).await?,
             ResourceSource::CurseForge => metadata(local::installed_curseforge(api, &target.dir, &list)).await?,
         };
-        let mut group = plan_source(api, target, roots, checker, installed, &provided).await?;
+        let mut group = plan_source(api, target, roots, checker, installed, &provided, repair.as_mut()).await?;
+        if let Some(r) = &repair {
+            only_dependencies(&mut group);
+            group.items.retain(|i| !r.local.filenames.contains(&i.file.filename.to_ascii_lowercase()));
+        }
         metadata(fill_titles(api, source, &mut group)).await?;
         plan.items.extend(group.items);
         plan.already_installed.extend(group.already_installed);
@@ -259,12 +366,14 @@ async fn plan_roots(api: &ResourceApi, target: &Target, roots: Vec<Root>, checke
         plan.incompatible.extend(group.incompatible);
     }
     cancel::check()?;
+    if let Some(repair) = repair { repair.deduplicate(&mut plan.items); }
     transaction::validate(&target.dir, &plan)?;
     Ok(plan)
 }
 
 async fn enabled_mod_ids(target: &Target, list: &[local::LocalResource]) -> Result<HashSet<String>> {
-    let paths: Vec<_> = list.iter().filter(|r| r.enabled && r.size > 0).filter_map(|r| local::safe_path(&target.dir, &r.filename).ok()).collect();
+    let paths: Vec<_> = list.iter().filter(|r| r.enabled && r.size > 0 && local::visible_mod(&r.filename, target.loader))
+        .filter_map(|r| local::safe_path(&target.dir, &r.filename).ok()).collect();
     let token = cancel::current();
     let ids = tokio::task::spawn_blocking(move || {
         let mut ids = HashSet::new();
@@ -307,6 +416,7 @@ async fn plan_source(
     checker: Option<&Checker>,
     installed: HashMap<String, Vec<String>>,
     provided: &HashSet<String>,
+    mut repair: Option<&mut Repair>,
 ) -> Result<InstallPlan> {
     let source = roots[0].resource.source;
     let mut plan = InstallPlan::default();
@@ -329,9 +439,12 @@ async fn plan_source(
     while let Some((root, parent)) = queue.pop_front() {
         cancel::check()?;
         let mut v = root.resource;
-        let Some(mut file) = v.file.clone() else {
-            missing.insert(v.project_id);
-            continue;
+        // 已安装的本体只作为依赖图入口，不要求下载地址，也不对它挑替代版本。
+        let installed_root = repair.is_some() && parent.is_none();
+        let mut file = match (&v.file, installed_root) {
+            (_, true) => ResFile { filename: root.old[0].clone(), url: String::new(), sha1: None, size: 0 },
+            (Some(file), false) => file.clone(),
+            (None, false) => { missing.insert(v.project_id); continue; }
         };
         let path = local::safe_path(&target.dir, &file.filename)?;
         if parent.is_some() && !file.filename.ends_with(".disabled") && path.is_file() {
@@ -339,31 +452,43 @@ async fn plan_source(
             continue;
         }
         let (mut compat, mut note, mut alternative) = (None, None, None);
-        if let (Some(c), ResourceKind::Mod) = (checker, target.kind) {
-            let (mut report, ids) = match root.checked {
+        if let (Some(c), ResourceKind::Mod, false) = (checker, target.kind, installed_root) {
+            let (mut report, mut ids, mut mods) = match root.checked {
                 Some(checked) => checked,
-                None => check_file(c, &file).await?,
+                None => check_file(c, &file, repair.as_deref()).await?,
             };
             if parent.is_some() && provided_by_installed(&ids, provided) {
                 plan.already_installed.push(v.project_id);
                 continue;
             }
-            if report.status == CompatStatus::Problem {
-                if let Some((alt, alt_report, ids)) = find_compatible(api, c, target, source, &v.project_id, &v.id).await {
+            let mismatch = repair.as_ref().is_some_and(|r| r.local.constraints.matches(&mods) == Some(false));
+            if report.status == CompatStatus::Problem || mismatch {
+                let rejected = if mismatch { ids.as_slice() } else { &[] };
+                if let Some((alt, (alt_report, alt_ids, alt_mods))) = find_compatible(api, c, target, &v, repair.as_deref(), rejected).await {
                     if parent.is_some() {
-                        if provided_by_installed(&ids, provided) {
+                        if provided_by_installed(&alt_ids, provided) {
                             plan.already_installed.push(v.project_id);
                             continue;
                         }
-                        note = Some(format!("原定的 {} 不兼容（{}），已自动换成 {}{}", v.version_number,
-                            report.problems.first().map(String::as_str).unwrap_or("未通过检查"), alt.version_number, type_hint(&alt.release_type)));
+                        if !mismatch {
+                            note = Some(format!("原定的 {} 不兼容（{}），已自动换成 {}{}", v.version_number,
+                                report.problems.first().map(String::as_str).unwrap_or("未通过检查"), alt.version_number, type_hint(&alt.release_type)));
+                        }
                         file = alt.file.clone().expect("候选版本都有文件");
                         v = alt;
                         report = alt_report;
+                        ids = alt_ids;
+                        mods = alt_mods;
                     } else {
                         alternative = Some(alt);
                     }
+                } else if mismatch {
+                    missing.insert(v.project_id);
+                    continue;
                 }
+            }
+            if let Some(r) = repair.as_deref_mut() {
+                r.candidates.insert((source, v.project_id.clone()), (ids, r.local.constraints.matches(&mods) == Some(true)));
             }
             compat = Some(report);
         }
@@ -471,6 +596,143 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[tokio::test]
+    async fn repair_ignores_inactive_providers() {
+        use super::super::compat::tests::zip_bytes;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target { dir: tmp.path().into(), kind: ResourceKind::Mod, game_version: Some("1.21".into()), loader: Some(LoaderKind::Fabric) };
+        for (file, name, text) in [
+            ("wrong.jar", "META-INF/mods.toml", "[[mods]]\nmodId='wrong'"),
+            ("server.jar", "fabric.mod.json", r#"{"id":"server","environment":"server"}"#),
+            (".hidden.jar", "fabric.mod.json", r#"{"id":"hidden"}"#),
+            ("good.jar", "fabric.mod.json", r#"{"id":"good"}"#),
+        ] { std::fs::write(tmp.path().join(file), zip_bytes(vec![(name, text.as_bytes().to_vec())])).unwrap(); }
+        std::fs::write(tmp.path().join("broken.jar"), b"?").unwrap();
+        let env = GameEnv { mc: "1.21".into(), loader: target.loader, loader_version: None, runtime_jar: None };
+        let (_, local) = repair_inputs(&target, &[], env).await.unwrap();
+        let list = local.installed;
+        assert_eq!(list.iter().map(|f| f.filename.as_str()).collect::<Vec<_>>(), ["broken.jar", "good.jar"]);
+        assert_eq!(local.provided, HashSet::from(["good".into()]));
+        assert_eq!(local.filenames.len(), 5);
+        let normal = enabled_mod_ids(&target, &local::scan(&target.dir, target.kind)).await.unwrap();
+        assert!(normal.contains("wrong") && normal.contains("server"));
+    }
+
+    #[tokio::test]
+    async fn constraints_include_non_roots() {
+        use super::super::compat::tests::zip_bytes;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target { dir: tmp.path().into(), kind: ResourceKind::Mod, game_version: None, loader: Some(LoaderKind::Fabric) };
+        let env = GameEnv { mc: "1.21".into(), loader: target.loader, loader_version: None, runtime_jar: None };
+        for (file, range) in [("a.jar", "*"), ("b.jar", "<2"), (".c.jar", "<1"), ("d.jar.disabled", "<1")] {
+            let text = format!(r#"{{"id":"{file}","depends":{{"lib":"{range}"}}}}"#);
+            std::fs::write(tmp.path().join(file), zip_bytes(vec![("fabric.mod.json", text.into_bytes())])).unwrap();
+        }
+        let (roots, local) = repair_inputs(&target, &["a.jar".into()], env.clone()).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        let path = tmp.path().join("lib.jar");
+        for (version, fits) in [("2", false), ("1", true)] {
+            let text = format!(r#"{{"id":"lib","version":"{version}"}}"#);
+            std::fs::write(&path, zip_bytes(vec![("fabric.mod.json", text.into_bytes())])).unwrap();
+            assert_eq!(local.constraints.matches(&health::top_mods(&path, &env).unwrap()), Some(fits));
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_download_failure_requires_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Checker {
+            cache_dir: tmp.path().into(), runtime: None,
+            env: GameEnv { mc: "1.21".into(), loader: Some(LoaderKind::Fabric), loader_version: None, runtime_jar: None },
+            downloader: Downloader::new(reqwest::Client::builder().no_proxy().build().unwrap(), crate::engine::mirror::Source::Official, 1),
+        };
+        c.downloader.retries = 1;
+        let mut file = root("lib", false).resource.file.unwrap();
+        file.url = "http://127.0.0.1:1/missing".into();
+        assert!(check_files(&c, &[&file], Arc::new(|_| {}), true).await.is_err());
+        assert_eq!(check_file(&c, &file, None).await.unwrap().0.status, CompatStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn dot_jars_are_listed_but_do_not_provide_fabric_or_quilt_mods() {
+        use super::super::compat::tests::zip_bytes;
+        use crate::engine::loader::LoaderKind::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(".lib.jar"), zip_bytes(vec![("fabric.mod.json", br#"{"id":"lib"}"#.to_vec())])).unwrap();
+        std::fs::write(dir.join("a.jar"), zip_bytes(vec![("fabric.mod.json", br#"{"id":"a","depends":{"lib":"*"}}"#.to_vec())])).unwrap();
+        let list = local::scan(dir, ResourceKind::Mod);
+        assert_eq!(list.len(), 2);
+        for loader in [Fabric, Quilt, Forge] {
+            let target = Target { dir: dir.into(), loader: Some(loader), kind: ResourceKind::Mod, game_version: None };
+            let ids = enabled_mod_ids(&target, &list).await.unwrap();
+            assert_eq!(ids.contains("lib"), loader == Forge);
+            let r = serde_json::to_value(health::check(dir, target.loader, "1.21")).unwrap();
+            if loader != Forge {
+                assert_eq!(r["checked"], 1);
+                assert_eq!(r["issues"][0]["kind"], "missing");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_tries_six_newest_against_all_local_constraints() {
+        use super::super::compat::tests::zip_bytes;
+        use sha1::{Digest, Sha1};
+        let tmp = tempfile::tempdir().unwrap();
+        let c = Checker {
+            cache_dir: tmp.path().into(), runtime: None,
+            env: GameEnv { mc: "1.21".into(), loader: Some(LoaderKind::Fabric), loader_version: None, runtime_jar: None },
+            downloader: Downloader::new(reqwest::Client::new(), crate::engine::mirror::Source::Official, 2),
+        };
+        let mut repair = Repair { progress: Arc::new(|_| {}), local: Default::default(), candidates: HashMap::new() };
+        for (id, range) in [("a", "<2"), ("b", ">=1.5")] {
+            let path = tmp.path().join(format!("{id}.jar"));
+            let meta = format!(r#"{{"id":"{id}","depends":{{"lib":"{range}"}}}}"#);
+            std::fs::write(&path, zip_bytes(vec![("fabric.mod.json", meta.into_bytes())])).unwrap();
+            repair.local.constraints.add(health::top_mods(&path, &c.env).unwrap());
+        }
+        let make = |date: &str, version: &str| {
+            let mut v = root("project", false).resource;
+            v.id = date.into();
+            v.published = date.into();
+            let file = v.file.as_mut().unwrap();
+            let meta = format!(r#"{{"id":"lib","version":"{version}"}}"#);
+            let bytes = zip_bytes(vec![("fabric.mod.json", meta.into_bytes())]);
+            file.sha1 = Some(hex::encode(Sha1::digest(&bytes)));
+            file.size = bytes.len() as u64;
+            std::fs::write(cache_path(&c.cache_dir, file), bytes).unwrap();
+            v
+        };
+        let original = make("9", "2.0");
+        let (_, ids, mods) = check_file(&c, original.file.as_ref().unwrap(), Some(&repair)).await.unwrap();
+        assert_eq!(repair.local.constraints.matches(&mods), Some(false));
+        let mut list = vec![make("1", "1.5"), make("2", "1.9"), make("3", "1.0"), original.clone()];
+        assert_eq!(try_versions(&c, list.clone(), &original, Some(&repair), &ids).await.unwrap().0.id, "2");
+        for date in ["4", "5", "6", "7", "8"] { list.push(make(date, "2.1")); }
+        assert!(try_versions(&c, list, &original, Some(&repair), &ids).await.is_none());
+    }
+
+    #[test]
+    fn repair_deduplicates_by_hash_or_primary_id_preferring_confirmed_matches() {
+        let mut repair = Repair { progress: Arc::new(|_| {}), local: Default::default(), candidates: HashMap::new() };
+        let mut items = Vec::new();
+        for (source, project, id, hash, fits) in [
+            ("modrinth", "first", "lib", "a", false), ("curseforge", "second", "lib", "b", true),
+            ("modrinth", "third", "", "B", false), ("modrinth", "fourth", "other", "c", false),
+        ] {
+            let item: PlanItem = serde_json::from_value(serde_json::json!({
+                "source":source, "projectId":project, "title":project, "versionId":"1", "versionNumber":"1",
+                "file":{"filename":format!("{project}.jar"), "sha1":hash.repeat(40), "url":"", "size":1}, "replaces":[], "requiredBy":"root"
+            })).unwrap();
+            let ids = if id.is_empty() { vec![] } else { vec![id.into()] };
+            repair.candidates.insert((item.source, project.into()), (ids, fits));
+            items.push(item);
+        }
+        repair.deduplicate(&mut items);
+        assert_eq!(items.iter().map(|i| i.project_id.as_str()).collect::<Vec<_>>(), ["second", "fourth"]);
+    }
+
     #[test]
     fn recognizes_installed_dependency_across_loaders_and_filenames() {
         let temp = tempfile::tempdir().unwrap();
@@ -511,6 +773,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_never_reinstalls_roots_or_replaces_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target { dir: temp.path().to_owned(), kind: ResourceKind::Mod, game_version: None, loader: None };
+        let api = ResourceApi { client: reqwest::Client::new(), curseforge_key: None };
+        let mut a = root("a", false);
+        a.resource.file = None;
+        a.resource.dependencies.push(crate::engine::resources::Dependency { project_id: "b".into(), version_id: None, kind: DepKind::Required });
+        let progress: ProgressFn = Arc::new(|_| panic!("不应下载本体"));
+        let mut repair = Repair { progress, local: Default::default(), candidates: HashMap::new() };
+        let mut plan = plan_source(&api, &target, vec![a, root("b", false)], None, HashMap::new(), &HashSet::new(), Some(&mut repair)).await.unwrap();
+        assert!(plan.unresolved.is_empty());
+        assert_eq!(plan.items[0].file.filename, "a-old.jar");
+        let mut dep = plan.items[0].clone();
+        dep.required_by = Some("a".into());
+        dep.file.filename = "dep.jar".into();
+        plan.items.push(dep);
+        only_dependencies(&mut plan);
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].file.filename, "dep.jar");
+        assert!(plan.items[0].replaces.is_empty());
+    }
+
+    #[tokio::test]
     async fn duplicate_updates_merge_old_names_and_keep_only_fully_disabled_projects_disabled() {
         let temp = tempfile::tempdir().unwrap();
         let target = Target { dir: temp.path().join("mods"), kind: ResourceKind::Mod, game_version: None, loader: None };
@@ -519,7 +804,7 @@ mod tests {
             let second = if enabled { "a-2.jar" } else { "a-2.jar.disabled" };
             let update = |name: &str, enabled| UpdateRoot { resource: root("a", false).resource, filename: name.into(), enabled };
             let roots = merge_updates(&target, vec![update("a-1.jar.disabled", false), update(second, enabled), update(second, enabled)]).unwrap();
-            let plan = plan_source(&api, &target, roots, None, HashMap::new(), &HashSet::new()).await.unwrap();
+            let plan = plan_source(&api, &target, roots, None, HashMap::new(), &HashSet::new(), None).await.unwrap();
             assert_eq!(plan.items.len(), 1);
             let item = &plan.items[0];
             assert_eq!(item.file.filename, if enabled { "a.jar" } else { "a.jar.disabled" });
@@ -543,7 +828,7 @@ mod tests {
         a.old.clear();
         a.resource.dependencies.push(crate::engine::resources::Dependency { kind: DepKind::Optional, project_id: "2".into(), version_id: None });
         let installed = HashMap::from([("1".into(), vec!["old.jar.disabled".into()]), ("2".into(), vec!["dep.jar.disabled".into()])]);
-        let plan = plan_source(&api, &target, vec![a], None, installed, &ids).await.unwrap();
+        let plan = plan_source(&api, &target, vec![a], None, installed, &ids, None).await.unwrap();
         assert_eq!(plan.items[0].replaces, ["old.jar.disabled"]);
         assert_eq!(plan.optional, ["2"]);
         local::set_enabled(&target.dir, "old.jar.disabled", true).unwrap();
@@ -564,7 +849,7 @@ mod tests {
             Dependency { kind: DepKind::Required, project_id: "4".into(), version_id: None },
         ];
         let installed = HashMap::from([("3".into(), vec!["conflict.jar".into()]), ("4".into(), vec!["lib.jar".into()])]);
-        let plan = plan_source(&api, &target, vec![a, root("2", true)], None, installed, &HashSet::new()).await.unwrap();
+        let plan = plan_source(&api, &target, vec![a, root("2", true)], None, installed, &HashSet::new(), None).await.unwrap();
         assert_eq!(plan.items.len(), 2);
         assert_eq!(plan.items[0].incompatible, ["3"]);
         assert_eq!(plan.items[0].unresolved, ["2"]);
@@ -596,13 +881,13 @@ mod tests {
             vec![root("1", a_disabled, &["2", "3"]), root("2", true, &[])]
         };
         let installed = || HashMap::from([("3".to_string(), vec!["lib.jar.disabled".to_string()])]);
-        let plan = plan_source(&api, &target, roots(true), None, installed(), &HashSet::new()).await.unwrap();
+        let plan = plan_source(&api, &target, roots(true), None, installed(), &HashSet::new(), None).await.unwrap();
         assert_eq!(plan.items.len(), 2);
         assert!(plan.unresolved.is_empty(), "{:?}", plan.unresolved);
         // 本体启用而前置禁用着，才要提醒
         let mut enabled = roots(false);
         enabled[0].resource.dependencies.truncate(1);
-        let plan = plan_source(&api, &target, enabled, None, installed(), &HashSet::new()).await.unwrap();
+        let plan = plan_source(&api, &target, enabled, None, installed(), &HashSet::new(), None).await.unwrap();
         assert_eq!(plan.unresolved, ["2"]);
     }
 

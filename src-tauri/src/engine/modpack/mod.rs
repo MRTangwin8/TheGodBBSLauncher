@@ -2,6 +2,7 @@
 
 pub mod export;
 pub mod pending;
+pub mod update;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -190,6 +191,8 @@ enum Manifest {
 }
 
 pub struct Modpack {
+    size: u64,
+    modified: std::time::SystemTime,
     pub path: PathBuf,
     pub info: ModpackInfo,
     /// 清单所在的目录前缀（有的包外面多套了一层文件夹）
@@ -200,10 +203,6 @@ pub struct Modpack {
 /// 包内路径只能是相对路径、不能跳出游戏目录（防 zip slip），也不能用 Windows 设备名等（规则见 `engine::safepath`）
 pub fn safe_rel(path: &str) -> Option<String> {
     crate::engine::safepath::rel(path)
-}
-
-fn join_safe(base: &Path, rel: &str) -> Option<PathBuf> {
-    crate::engine::safepath::join(base, rel)
 }
 
 /// zip 条目是不是符号链接（Unix 上打的包会把链接存成条目）
@@ -235,7 +234,9 @@ fn read_text(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Str
 
 impl Modpack {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|_| Error::Other("不是有效的整合包（zip）文件".into()))?;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|_| Error::Other("不是有效的整合包（zip）文件".into()))?;
         let names: Vec<String> = zip.file_names().map(str::to_string).collect();
         // 取层级最浅的清单
         let find = |file: &str| {
@@ -317,7 +318,8 @@ impl Modpack {
                 let loader = m.addons.iter().find_map(|a| loader_from_id(&a.id).map(|l| (l, a.version.clone())));
                 let mut warnings = Vec::new();
                 if m.addons.iter().any(|a| a.id == "optifine") {
-                    warnings.push("整合包要求 OptiFine，启动器暂不支持自动安装，需要手动放进 mods".into());
+                    let warning = Error::coded("modpack.optifine", &[], "整合包需要 OptiFine，请手动将它放入 mods 文件夹。");
+                    warnings.push(serde_json::to_value(&warning)?.as_str().unwrap_or_default().into());
                 }
                 let launch = m.launch_info.clone();
                 ModpackInfo {
@@ -338,7 +340,7 @@ impl Modpack {
                 }
             }
         };
-        Ok(Self { path: path.to_path_buf(), info, prefix, manifest })
+        Ok(Self { path: path.to_path_buf(), size: meta.len(), modified: meta.modified()?, info, prefix, manifest })
     }
 
     /// 需要下载的文件；CurseForge 引用要查 API 换成下载地址
@@ -393,8 +395,18 @@ impl Modpack {
 
     /// 同上；`cancel` 被取消时在下一个文件前停下
     pub fn extract_overrides_with(&self, game_dir: &Path, cancel: Option<&crate::engine::cancel::CancelToken>) -> Result<usize> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(&self.path)?).map_err(|e| Error::Other(e.to_string()))?;
-        let mut count = 0;
+        Ok(self.overrides(Some(game_dir), cancel, true)?.len())
+    }
+
+    // 关联旧包时只读压缩流，不能把原版配置解压到玩家的实例里。
+    fn overrides(&self, game_dir: Option<&Path>, cancel: Option<&crate::engine::cancel::CancelToken>, hash: bool) -> Result<Vec<(String, String)>> {
+        let file = std::fs::File::open(&self.path)?;
+        let meta = file.metadata()?;
+        if meta.len() != self.size || meta.modified()? != self.modified {
+            return Err(Error::coded("modpack.changed", &[], "整合包文件在处理期间被修改，请重新选择"));
+        }
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| Error::Other(e.to_string()))?;
+        let mut files = Vec::new();
         // 顺序有意义：mrpack 的 client-overrides 覆盖 overrides
         for dir in override_dirs(&self.manifest, &self.prefix) {
             for i in 0..zip.len() {
@@ -407,17 +419,15 @@ impl Modpack {
                 if entry.is_dir() || rel.is_empty() || is_symlink_entry(&entry) {
                     continue;
                 }
-                let Some(dest) = join_safe(game_dir, rel) else { continue };
-                crate::engine::safepath::no_links(game_dir, &dest)?;
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = std::fs::File::create(&dest)?;
-                std::io::copy(&mut entry, &mut out)?;
-                count += 1;
+                let Some(rel) = safe_rel(rel) else { continue };
+                if update::internal(&rel) { continue; }
+                if !hash { files.push((rel, String::new())); continue; }
+                let mut out = game_dir.map(|dir| update::create_output(dir, &rel)).transpose()?;
+                let hash = update::stream_hash(&mut entry, out.as_mut(), cancel)?;
+                files.push((rel, hash));
             }
         }
-        Ok(count)
+        Ok(files)
     }
 }
 

@@ -32,12 +32,14 @@ const DEFAULT_ON: &[&str] = &["mods", "config", "defaultconfigs", "kubejs", "scr
 
 pub fn candidates(game_dir: &Path, version_id: &str) -> Vec<ExportEntry> {
     let Ok(entries) = std::fs::read_dir(game_dir) else { return vec![] };
+    let shared = !game_dir.ends_with(Path::new("versions").join(version_id));
     let mut out: Vec<ExportEntry> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let own = name == format!("{version_id}.json") || name == format!("{version_id}.jar");
-            let skip = own || NEVER.contains(&name.as_str()) || name.starts_with("natives-") || name.starts_with("hs_err_pid");
+            let own = super::update::own(&name, version_id);
+            if shared && matches!(super::update::fold(&name).as_str(), "versions" | "libraries" | "assets") { return None; }
+            let skip = own || super::update::internal(&name) || NEVER.contains(&name.as_str()) || name.starts_with("natives-") || name.starts_with("hs_err_pid");
             (!skip).then(|| ExportEntry {
                 default_on: DEFAULT_ON.contains(&name.as_str()),
                 is_dir: e.file_type().map(|t| t.is_dir()).unwrap_or(false),
@@ -85,6 +87,7 @@ pub struct ExportSummary {
 }
 
 fn walk(base: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
+    if super::update::internal(rel.rsplit('/').next().unwrap_or_default()) { return; }
     let path = base.join(rel);
     if path.is_dir() {
         let Ok(entries) = std::fs::read_dir(&path) else { return };
@@ -123,7 +126,7 @@ pub async fn export(
 ) -> Result<ExportSummary> {
     let mut files = Vec::new();
     for entry in &opts.include {
-        if super::safe_rel(entry).is_some_and(|e| !e.contains('/')) {
+        if super::safe_rel(entry).is_some_and(|e| e == *entry && !e.contains('/') && !super::update::internal(&e)) {
             walk(game_dir, entry, &mut files);
         }
     }

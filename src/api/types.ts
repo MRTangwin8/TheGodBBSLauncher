@@ -261,6 +261,13 @@ export interface DeviceCode {
   interval: number;
 }
 
+export interface SkinPreview {
+  dataUrl: string;
+  width: number;
+  height: number;
+  sha1: string;
+}
+
 export interface JavaInstall {
   path: string;
   major: number;
@@ -495,6 +502,26 @@ export interface UpdateCheck {
   unknown: number;
 }
 
+export interface ModHealthFile {
+  filename: string;
+  name: string;
+  version: string;
+  modified: number; // Unix 毫秒
+}
+
+export interface ModIssue {
+  kind: "duplicate" | "missing" | "version" | "breaks" | "wrongLoader";
+  severity: "error" | "warning";
+  modId: string;
+  files: ModHealthFile[];
+  range: string;
+  current: string;
+  disabled: string[];
+}
+
+export interface ModHealth { issues: ModIssue[]; checked: number; pending: boolean }
+export interface ModFixPlan extends InstallPlan { unknownFiles: string[]; dependenciesOnly: boolean }
+
 export type PackFormat = "modrinth" | "curseforge" | "mcbbs";
 
 export interface ModpackInfo {
@@ -540,6 +567,39 @@ export interface ExportSummary {
   bundled: number;
 }
 
+export interface PackPlatform {
+  source: ResourceSource;
+  projectId: string;
+  versionId: string;
+}
+export interface ModpackOrigin {
+  format: string;
+  name: string;
+  version: string;
+  source?: ResourceSource | null;
+  projectId?: string | null;
+  versionId?: string | null;
+}
+export interface ModpackUpdates {
+  versions: ResourceVersion[];
+  recommended: string | null;
+  currentMissing: boolean;
+  changelogs: Record<string, string>;
+}
+export interface ModpackReport {
+  oldVersion: string;
+  newVersion: string;
+  backup: string;
+  copied: number;
+  replaced: string[];
+  conflicts: string[];
+  duplicates: string[];
+  incompatible: string[];
+  disabled: string[];
+  restored: string[];
+  warnings: string[];
+}
+
 /** 版本管理 → 管理：这个版本自己的设置，空着的跟随全局 */
 export interface InstanceSettings {
   isolated: boolean;
@@ -552,7 +612,8 @@ export interface InstanceSettings {
 
 export interface InstanceInfo {
   settings: InstanceSettings;
-  modpack: { format: string; name: string; version: string } | null;
+  modpack: ModpackOrigin | null;
+  modpackBaseline: boolean;
   /** 这个版本运行时用的游戏目录（存档、模组都在这里） */
   gameDir: string;
   globalIsolate: boolean;
@@ -601,6 +662,9 @@ export interface Screenshot {
   /** Unix 秒 */
   modified: number;
 }
+
+export interface OptionsSource { id: string; keys: number; modified: number }
+export interface OptionsCopied { copied: number; skipped: number; common: number }
 
 /** 联机房间里的一个人；名字是对方自己填的，只当纯文本显示 */
 export interface MpProfile {

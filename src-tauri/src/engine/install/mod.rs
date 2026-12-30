@@ -171,6 +171,7 @@ pub async fn install_vanilla(
         Arc::new(move |p| report(stage, p))
     };
 
+    check_vanilla(game, &entry.id)?;
     mark_incomplete(game, &entry.id);
     let json_path = game.version_json(&entry.id);
     let r = downloader
@@ -203,6 +204,32 @@ pub async fn install_vanilla(
         mark_complete(game, &entry.id);
     }
     Ok(report)
+}
+
+// 不能用会备份损坏文件的读取接口：确认原版身份前不应改动目录。
+fn check_vanilla(game: &GameDir, mc: &str) -> Result<()> {
+    validate_version_name(mc)?;
+    let read = |path: PathBuf| -> Result<Option<serde_json::Value>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let custom = read(game.version_json(mc))?.is_some_and(|v| {
+        !v["inheritsFrom"].is_null() || v["id"] != mc
+            || serde_json::from_value::<VersionJson>(v.clone()).is_ok_and(|v| {
+                crate::engine::loader::detect(&v).is_some() || crate::engine::loader::optifine::detect(&v).is_some()
+            }) || v.get(crate::engine::meta::version::MC_VERSION_KEY).is_some_and(|id| id != mc)
+    });
+    if custom || read(game.versions().join(mc).join(crate::engine::instance::FILE_NAME))?.is_some_and(|v| !v["modpack"].is_null()) {
+        return Err(not_vanilla(mc));
+    }
+    Ok(())
+}
+
+pub(crate) fn not_vanilla(mc: &str) -> Error {
+    Error::coded("install.notVanilla", &[("mc", &mc)], format!("「{mc}」已被其他版本占用，请先给那个版本改名，再安装原版 {mc}"))
 }
 
 fn ensure_ok(r: &DownloadReport) -> Result<()> {
@@ -277,6 +304,13 @@ pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
 
 /// 版本名会成为文件夹名，不能有路径分隔符和 Windows 不允许的字符，也不能是 CON、NUL 这类设备名
 pub fn validate_version_name(name: &str) -> Result<()> {
+    if crate::engine::modpack::update::internal(&format!("{name}.json").to_ascii_lowercase()) {
+        return Err(Error::coded("install.reserved", &[("name", &name)], format!("「{name}」是启动器保留的名称，请换个名字")));
+    }
+    validate_existing_name(name)
+}
+
+fn validate_existing_name(name: &str) -> Result<()> {
     let bad = name.is_empty() || name != name.trim() || !crate::engine::safepath::name_ok(name);
     if bad {
         return Err(Error::Other(format!("版本名「{name}」不合法：不能为空，不能包含 / \\ : * ? \" < > |，也不能是 CON、NUL 这类系统保留名")));
@@ -286,11 +320,19 @@ pub fn validate_version_name(name: &str) -> Result<()> {
 
 /// 重命名版本：整个文件夹一起改名（版本隔离下的存档、模组跟着走），再改 json 里的 id 和 jar 文件名
 pub fn rename_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
+    rename_version_then(game, old, new, || Ok(()))
+}
+
+// 交换实例时要等第二次改名成功才丢弃旧 JSON，否则回滚会改变原始字节和未知字段。
+pub(crate) fn rename_version_then(game: &GameDir, old: &str, new: &str, after: impl FnOnce() -> Result<()>) -> Result<()> {
     if old == new {
-        return Ok(());
+        return after();
     }
+    validate_existing_name(old)?;
     validate_version_name(new)?;
-    if game.versions().join(new).exists() {
+    let src = game.versions().join(old);
+    let dir = game.versions().join(new);
+    if dir.try_exists()? || std::fs::symlink_metadata(&dir).is_ok() {
         return Err(Error::Other(format!("已经有名为「{new}」的版本了")));
     }
     // 被别的版本继承时改名会把它们弄坏
@@ -300,15 +342,43 @@ pub fn rename_version(game: &GameDir, old: &str, new: &str) -> Result<()> {
     let old_json = game.version_json(old);
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&old_json).map_err(|_| Error::VersionNotFound(old.into()))?)?;
     remember_mc_version(game, old, &mut v);
-    std::fs::rename(game.versions().join(old), game.versions().join(new))?;
-    let dir = game.versions().join(new);
-    v["id"] = serde_json::Value::String(new.to_string());
-    std::fs::write(game.version_json(new), serde_json::to_string_pretty(&v)?)?;
-    let _ = std::fs::remove_file(dir.join(format!("{old}.json")));
-    let old_jar = dir.join(format!("{old}.jar"));
-    if old_jar.is_file() {
-        std::fs::rename(old_jar, game.version_jar(new))?;
+    for ext in ["json", "jar"] {
+        let target = src.join(format!("{new}.{ext}"));
+        crate::engine::safepath::no_links(&game.versions(), &target)?;
+        if target.try_exists()? { return Err(Error::Other(format!("改名会覆盖已有文件：{}", target.display()))); }
     }
+    v["id"] = serde_json::Value::String(new.to_string());
+    let text = serde_json::to_string_pretty(&v)?;
+    let jar = game.version_jar(old).is_file();
+    let rename = |from: &Path, to: &Path| crate::engine::fsutil::rename_retry(from, to, 12);
+    rename(&src, &dir).map_err(|e| Error::coded("install.renameBusy", &[("id", &old), ("reason", &e)],
+        format!("有程序正占用「{old}」里的文件（比如打开着的文件夹、解压软件或杀毒软件），关掉后再试。什么都没有改动（{e}）")))?;
+    let old_jar = dir.join(format!("{old}.jar"));
+    let mut moved = false;
+    let mut written = false;
+    let result = (|| {
+        crate::engine::fsutil::write_atomic(&game.version_json(new), text)?;
+        written = true;
+        if jar {
+            rename(&old_jar, &game.version_jar(new))?;
+            moved = true;
+        }
+        after()
+    })();
+    if let Err(e) = result {
+        let undo = (|| {
+            if moved { rename(&game.version_jar(new), &old_jar)?; }
+            if written { std::fs::remove_file(game.version_json(new))?; }
+            rename(&dir, &src)
+        })();
+        return Err(match undo {
+            Ok(()) => e,
+            // 内容都还在，只是名字没改回来：说清现在叫什么，别让人以为存档没了
+            Err(io) => Error::coded("install.renameStuck", &[("old", &old), ("new", &new), ("reason", &io)],
+                format!("「{old}」的文件都还在，但名字没能改回来，现在叫「{new}」。请关掉占用它的程序，再手动改回原名：{io}")),
+        });
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{old}.json")));
     Ok(())
 }
 
@@ -463,8 +533,13 @@ pub fn create_inheriting_version(game: &GameDir, name: &str, mc: &str) -> Result
         "releaseTime": parent["releaseTime"],
         "time": parent["time"],
     });
-    std::fs::create_dir_all(game.versions().join(name))?;
-    std::fs::write(game.version_json(name), serde_json::to_string_pretty(&json)?)?;
+    let text = serde_json::to_string_pretty(&json)?;
+    let dir = game.versions().join(name);
+    std::fs::create_dir(&dir)?;
+    if let Err(e) = crate::engine::fsutil::write_atomic(&game.version_json(name), text) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -576,6 +651,64 @@ mod tests {
         assert_eq!(v["id"], "1.21.11-NeoForge-21.11.48");
         assert_eq!(v["inheritsFrom"], "1.21.11");
         assert!(!new.join("neoforge-21.11.48.json").exists());
+    }
+
+    #[test]
+    fn merged_optifine_is_not_vanilla() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = GameDir::new(tmp.path());
+        std::fs::create_dir_all(game.versions().join("1.21")).unwrap();
+        std::fs::write(game.version_json("1.21"), r#"{"id":"1.21","libraries":[{"name":"optifine:OptiFine:1.21_HD_U_J1"}],"mainClass":"net.minecraft.launchwrapper.Launch"}"#).unwrap();
+        assert!(matches!(check_vanilla(&game, "1.21"), Err(Error::Coded { key: "install.notVanilla", .. })));
+    }
+
+    #[tokio::test]
+    async fn vanilla_install_refuses_custom_instances_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = GameDir::new(tmp.path());
+        let dir = game.versions().join("1.21");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry: ManifestEntry = serde_json::from_str(r#"{"id":"1.21","type":"release","time":"","releaseTime":"","url":""}"#).unwrap();
+        let mut downloader = Downloader::new(reqwest::Client::new(), Source::Official, 1);
+        downloader.retries = 0;
+        let platform = Platform::current();
+        let install = || install_vanilla(&downloader, &game, &entry, &platform, Arc::new(|_, _| {}));
+        for json in [r#"{"id":"1.21","inheritsFrom":"1.20"}"#, r#"{"id":"1.21","godbbsMcVersion":"1.20"}"#, r#"{"id":"other"}"#] {
+            std::fs::write(game.version_json("1.21"), json).unwrap();
+            assert!(matches!(install().await, Err(Error::Coded { key: "install.notVanilla", .. })));
+            assert!(!is_marked_incomplete(&game, "1.21"));
+            assert_eq!(std::fs::read(game.version_json("1.21")).unwrap(), json.as_bytes());
+        }
+        // 别的启动器会把加载器合并进同名文件夹，id 也还叫 1.21
+        std::fs::write(game.version_json("1.21"), r#"{"id":"1.21","libraries":[{"name":"net.fabricmc:fabric-loader:0.16.0"}],"mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient"}"#).unwrap();
+        assert!(matches!(check_vanilla(&game, "1.21"), Err(Error::Coded { key: "install.notVanilla", .. })));
+        std::fs::write(game.version_json("1.21"), r#"{"id":"1.21","inheritsFrom":null}"#).unwrap();
+        check_vanilla(&game, "1.21").unwrap();
+        std::fs::write(game.version_json("1.21"), "{").unwrap();
+        check_vanilla(&game, "1.21").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::write(game.version_json("1.21"), r#"{"id":"1.21"}"#).unwrap();
+        std::fs::write(dir.join("godbbs.json"), r#"{"modpack":null}"#).unwrap();
+        check_vanilla(&game, "1.21").unwrap();
+        std::fs::write(dir.join("godbbs.json"), r#"{"modpack":{}}"#).unwrap();
+        assert!(matches!(install().await, Err(Error::Coded { key: "install.notVanilla", .. })));
+        assert!(!is_marked_incomplete(&game, "1.21"));
+    }
+
+    #[test]
+    fn internal_names_are_only_allowed_as_rename_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = GameDir::new(tmp.path());
+        let old = ".modpack-files";
+        std::fs::create_dir_all(game.versions().join(old)).unwrap();
+        std::fs::write(game.version_json(old), r#"{"id":".modpack-files","inheritsFrom":"1.20"}"#).unwrap();
+        for name in ["GodBBS", ".ModPack-Pending", ".modpack-files"] {
+            assert!(validate_version_name(name).is_err());
+            assert!(copy_version(&game, old, name).is_err());
+        }
+        assert!(rename_version(&game, old, "GodBBS").is_err());
+        rename_version(&game, old, "Pack").unwrap();
+        assert!(game.version_json("Pack").is_file());
     }
 
     #[test]

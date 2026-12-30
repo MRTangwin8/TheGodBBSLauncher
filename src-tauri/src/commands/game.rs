@@ -100,12 +100,11 @@ pub struct LaunchResult {
 /// 取当前账号的启动身份，必要时刷新令牌。返回 (身份, 外置登录的 API 根地址, 是不是离线)。
 /// 连不上登录服务器时用上次的登录信息继续（只能玩单人）；明确说登录失效了的才报错
 async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>, bool)> {
-    let (account, secret) = {
+    let account = {
         let store = state.accounts.lock().await;
         let acc = store.selected().cloned().ok_or_else(|| Error::coded("launch.noAccount", &[], "还没有账号，先去「个人空间」添加一个吧"))?;
         crate::edition::check_account_kind(acc.kind)?;
-        let secret = store.secret(&acc.id)?;
-        (acc, secret)
+        acc
     };
     match account.kind {
         AccountKind::Offline => Ok((
@@ -120,31 +119,23 @@ async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>, bo
             false,
         )),
         AccountKind::Microsoft => {
-            let mut offline = false;
-            let mut secret = secret.ok_or_else(|| Error::coded("auth.msLost", &[], "正版登录信息丢失，请重新登录"))?;
-            let mut account = account;
-            if secret.is_expired() {
-                let refresh = secret.refresh_token.clone().ok_or_else(|| Error::coded("auth.msExpired", &[], "正版登录已过期，请重新登录"))?;
-                match microsoft::refresh(&state.client, &refresh).await {
-                    Ok(session) => {
-                        account.name = session.name;
-                        account.uuid = session.uuid;
-                        secret = session.secret;
-                        state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
-                    }
-                    Err(e) if e.is_transient() => offline = true,
-                    Err(e) => return Err(e),
+            let (name, access_token, offline) = match microsoft::session(&state.accounts, &state.client, &account.id, None).await {
+                Ok(session) => (session.name, session.secret.access_token, false),
+                Err(e) if e.is_transient() => {
+                    let secret = state.accounts.lock().await.secret(&account.id)?.ok_or_else(microsoft::expired)?;
+                    (account.name, secret.access_token, true)
                 }
-            }
+                Err(e) => return Err(e),
+            };
             Ok((
-                LaunchAuth { name: account.name, uuid: account.uuid, access_token: secret.access_token, user_type: "msa", xuid: "0".into() },
+                LaunchAuth { name, uuid: account.uuid, access_token, user_type: "msa", xuid: "0".into() },
                 None,
                 offline,
             ))
         }
         AccountKind::Yggdrasil => {
             let api = account.server.clone().ok_or_else(|| Error::coded("auth.yggNoServer", &[], "外置登录缺少服务器地址"))?;
-            let mut secret = secret.ok_or_else(|| Error::coded("auth.yggLost", &[], "外置登录信息丢失，请重新登录"))?;
+            let mut secret = state.accounts.lock().await.secret(&account.id)?.ok_or_else(|| Error::coded("auth.yggLost", &[], "外置登录信息丢失，请重新登录"))?;
             let mut account = account;
             let mut offline = false;
             match yggdrasil::ensure_valid(&state.client, &api, &secret).await {
@@ -152,7 +143,7 @@ async fn launch_auth(state: &AppState) -> Result<(LaunchAuth, Option<String>, bo
                     account.name = session.name;
                     account.uuid = session.uuid;
                     secret = session.secret;
-                    state.accounts.lock().await.upsert(account.clone(), Some(&secret))?;
+                    state.accounts.lock().await.update_session(&account.id, &account.name, &account.uuid, &secret)?;
                 }
                 Ok(None) => {}
                 Err(e) if e.is_transient() => offline = true,
@@ -179,8 +170,11 @@ pub async fn launch_game(
 ) -> Result<LaunchResult> {
     let state: &AppState = &state;
     // 补文件、下 Java 的阶段可以取消；游戏一旦启动就不受影响（见 JobGuard::run）
+    super::versions::start_install(state, &version_id, true).await?;
     let job = state.cancellable(&version_id);
-    job.run(prepare_and_launch(app, state, version_id.clone(), server, game_language)).await
+    let result = job.run(prepare_and_launch(app, state, version_id.clone(), server, game_language)).await;
+    state.installing.lock().await.remove(&version_id);
+    result
 }
 
 async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String, server: Option<String>, game_language: Option<String>) -> Result<LaunchResult> {
@@ -189,11 +183,9 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
     let settings = state.settings.read().await.clone();
     let platform = Platform::current();
     let game = GameDir::new(settings.game_dir.clone());
-    if !crate::engine::safepath::name_ok(&version_id) {
-        return Err(Error::VersionNotFound(version_id));
-    }
-    let game_dir = instance::game_dir(&game, &version_id, settings.isolate_versions);
+    let (game_dir, reading) = state.writing_instance(&game, &version_id, settings.isolate_versions)?;
     let launching = state.launching(&game_dir)?;
+    drop(reading);
 
     let reporter = |stage: Stage| -> Arc<dyn Fn(Progress) + Send + Sync> {
         let (app, version_id) = (app.clone(), version_id.clone());

@@ -9,7 +9,7 @@ import { formatBytes, formatDate, releaseType } from "../utils";
 import { errKey, errText, t } from "../i18n";
 
 const props = defineProps<{ project: Project; kind: ResourceKind; versionId: string }>();
-const emit = defineEmits<{ close: []; installed: [] }>();
+const emit = defineEmits<{ close: [] }>();
 const versions = useVersionsStore();
 
 const list = ref<ResourceVersion[]>([]);
@@ -64,7 +64,7 @@ async function confirm() {
     job.report = r;
     job.status = r.failed.length ? "failed" : "done";
     if (r.failed.length) job.error = t("progress.filesFailed", { n: r.failed.length, reason: r.failed[0].reason });
-    else emit("installed");
+    else versions.resourcesRevision++;
   } catch (e) {
     job.status = "failed";
     job.cancelling = errKey(e) === "err.cancelled";
