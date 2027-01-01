@@ -4,6 +4,8 @@ import { api, onGameExit, onGameLog } from "../api";
 import { useVersionsStore } from "./versions";
 import { useSettingsStore } from "./settings";
 import type { CrashAnalysis, GameExit, ModIssue } from "../api/types";
+import { ask } from "../utils";
+import { t } from "../i18n";
 
 export interface GameRun {
   runId: string;
@@ -116,6 +118,26 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
+  /** 玩家指定的 Java 不适合这个版本时问一声。auto：这次改用自动选择；keep：照旧；stop：不启动 */
+  async function checkJava(versionId: string): Promise<"auto" | "keep" | "stop"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const issue = await Promise.race([
+      api.javaCheck(versionId).catch(() => null),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 5000); }),
+    ]);
+    clearTimeout(timer);
+    if (!issue) return "keep";
+    const key = `javaKeep:${versionId}:${issue.kind}:${issue.path}`;
+    try {
+      if (localStorage.getItem(key)) return "keep";
+    } catch { /* 存储不可用就每次都问 */ }
+    if (await ask(t(`launch.javaIssue.${issue.kind}`, { required: issue.required, actual: issue.actual ?? "", path: issue.path }))) return "auto";
+    // 指定的 Java 都没了，没法照旧
+    if (issue.kind === "missing") return "stop";
+    try { localStorage.setItem(key, "1"); } catch { /* 不影响这次启动 */ }
+    return "keep";
+  }
+
   async function launch(versionId: string, server?: string | null): Promise<boolean> {
     if (launching.value) return false;
     const versions = useVersionsStore();
@@ -132,13 +154,19 @@ export const useGameStore = defineStore("game", () => {
       launching.value = null;
       return false;
     }
+    const java = await checkJava(versionId);
+    if (java === "stop") {
+      versions.dismiss(versionId);
+      launching.value = null;
+      return false;
+    }
     // 后端一开始启动就把它记成「上次启动的版本」，界面这份设置也要跟上：
     // 不然回到首页选中的还是旧版本，之后保存别的设置时还会把旧值写回去
     const settings = useSettingsStore().settings;
     if (settings) settings.lastVersion = versionId;
     job.cancellable = true;
     try {
-      const r = await api.launchGame(versionId, server);
+      const r = await api.launchGame(versionId, server, java === "auto");
       runs[r.runId] = {
         ...r,
         offline: r.offline ?? false,

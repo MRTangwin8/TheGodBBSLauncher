@@ -446,6 +446,7 @@ pub struct ServerStatus {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(6);
+const PONG_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PACKET: usize = 2 * 1024 * 1024;
 
 /// 查询服务器状态。port 为空时先查 SRV 记录（_minecraft._tcp.主机名），和游戏的做法一样
@@ -454,9 +455,7 @@ pub async fn ping(host: &str, port: Option<u16>) -> Result<ServerStatus> {
         Some(p) => (host.to_string(), p),
         None => srv_lookup(host).await.unwrap_or_else(|| (host.to_string(), 25565)),
     };
-    tokio::time::timeout(TIMEOUT, ping_at(host, &connect_host, connect_port))
-        .await
-        .map_err(|_| Error::Other("连接超时：服务器没有响应".into()))?
+    ping_at(host, &connect_host, connect_port, TIMEOUT, PONG_TIMEOUT).await
 }
 
 async fn srv_lookup(host: &str) -> Option<(String, u16)> {
@@ -471,7 +470,27 @@ async fn srv_lookup(host: &str) -> Option<(String, u16)> {
     (!target.is_empty()).then(|| (target.to_string(), best.port()))
 }
 
-async fn ping_at(host: &str, connect_host: &str, port: u16) -> Result<ServerStatus> {
+async fn ping_at(host: &str, connect_host: &str, port: u16, timeout: Duration, pong_timeout: Duration) -> Result<ServerStatus> {
+    let (mut stream, mut status, status_rtt) = tokio::time::timeout(timeout, connect_and_status(host, connect_host, port))
+        .await
+        .map_err(|_| Error::Other("连接超时：服务器没有响应".into()))??;
+
+    // Ping 包测延迟，单独计时：状态已经拿到了，不能因为等它而算成超时。有的服务器不回，就用状态请求的往返时间
+    let t0 = Instant::now();
+    let mut ping = vec![9, 1];
+    ping.extend_from_slice(&0x6764_6262_7300_0000_i64.to_be_bytes());
+    let pong = async {
+        stream.write_all(&ping).await?;
+        read_packet(&mut stream).await
+    };
+    status.latency_ms = match tokio::time::timeout(pong_timeout, pong).await {
+        Ok(Ok(_)) => t0.elapsed().as_millis() as u64,
+        _ => status_rtt.as_millis() as u64,
+    };
+    Ok(status)
+}
+
+async fn connect_and_status(host: &str, connect_host: &str, port: u16) -> Result<(TcpStream, ServerStatus, Duration)> {
     let mut stream = TcpStream::connect((connect_host, port)).await.map_err(|e| Error::Other(format!("连不上服务器：{e}")))?;
     let _ = stream.set_nodelay(true);
 
@@ -498,21 +517,7 @@ async fn ping_at(host: &str, connect_host: &str, port: u16) -> Result<ServerStat
     }
     let len = usize::try_from(read_varint_buf(&mut r)?).map_err(|_| bad_reply())?;
     let json = String::from_utf8_lossy(r.take(len).map_err(|_| bad_reply())?).into_owned();
-    let mut status = parse_status(&json)?;
-
-    // Ping 包测延迟；有的服务器不回，就用状态请求的往返时间
-    let t0 = Instant::now();
-    let mut ping = vec![9, 1];
-    ping.extend_from_slice(&0x6764_6262_7300_0000_i64.to_be_bytes());
-    let pong = async {
-        stream.write_all(&ping).await?;
-        read_packet(&mut stream).await
-    };
-    status.latency_ms = match tokio::time::timeout(Duration::from_secs(2), pong).await {
-        Ok(Ok(_)) => t0.elapsed().as_millis() as u64,
-        _ => status_rtt.as_millis() as u64,
-    };
-    Ok(status)
+    Ok((stream, parse_status(&json)?, status_rtt))
 }
 
 fn bad_reply() -> Error {
@@ -763,6 +768,33 @@ mod tests {
         });
         let st = ping("127.0.0.1", Some(port)).await.unwrap();
         assert_eq!((st.version.as_str(), st.online, st.max, st.motd.as_str()), ("测试服", 3, 20, "hi"));
+    }
+
+    #[tokio::test]
+    async fn keeps_status_when_pong_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_packet(&mut s).await.unwrap();
+            assert_eq!(read_packet(&mut s).await.unwrap(), [0]);
+            let json = r#"{"version":{"name":"慢 Pong","protocol":767},"players":{"max":20,"online":3},"description":"ok"}"#;
+            let mut body = vec![0];
+            put_varint(&mut body, json.len() as i32);
+            body.extend_from_slice(json.as_bytes());
+            let mut out = Vec::new();
+            put_varint(&mut out, body.len() as i32);
+            out.extend_from_slice(&body);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            s.write_all(&out).await.unwrap();
+            // 一直不回 Pong，也不断开
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        // 状态用掉 300 毫秒，再等 300 毫秒 Pong：加起来超过 500，但状态本身没超时
+        let ms = Duration::from_millis;
+        let st = ping_at("127.0.0.1", "127.0.0.1", port, ms(500), ms(300)).await.unwrap();
+        assert_eq!((st.version.as_str(), st.online), ("慢 Pong", 3));
+        assert!((300..500).contains(&st.latency_ms), "延迟用状态请求的往返时间：{}", st.latency_ms);
     }
 
     #[tokio::test]

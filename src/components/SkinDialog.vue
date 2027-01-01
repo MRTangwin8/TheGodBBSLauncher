@@ -117,7 +117,7 @@ async function apply(action: "upload" | "reset") {
 
 <style scoped>
 .dialog.box[open] { margin: auto; padding: 0; width: min(510px, 94vw); max-height: 92vh; overflow: auto; color: var(--text); background: var(--bg-box-solid); overflow-wrap: anywhere; }
-.dialog::backdrop { background: color-mix(in srgb, var(--brown-dark) 45%, transparent); backdrop-filter: blur(2px); }
+.dialog::backdrop { background: color-mix(in srgb, var(--brown-dark) 45%, transparent); backdrop-filter: var(--soft-blur, blur(2px)); }
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; text-align: center; }
 .model { display: grid; place-items: center; min-height: 184px; margin-top: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-box-alt); }
 .options, .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }

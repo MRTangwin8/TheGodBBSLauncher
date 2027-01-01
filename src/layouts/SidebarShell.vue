@@ -209,6 +209,6 @@ watch(collapsed, (v) => {
   text-align: center;
   color: rgba(255, 255, 255, 0.9);
   background: rgba(43, 29, 16, 0.45);
-  backdrop-filter: blur(4px);
+  backdrop-filter: var(--soft-blur, blur(4px));
 }
 </style>

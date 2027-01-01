@@ -3,7 +3,7 @@ import { ask } from "../utils";
 import { mergeForm } from "../form-merge";
 import { notice } from "../dialogs";
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, inTauri } from "../api";
 import type { InstallPlan, InstanceInfo, InstanceSettings, JavaInstall, LocalResource, MemoryInfo, ModUpdate, World, WorldBackup } from "../api/types";
@@ -19,6 +19,7 @@ import CopyOptions from "../components/instance/CopyOptions.vue";
 import ModHealthPanel from "../components/instance/ModHealthPanel.vue";
 import ModpackUpdateDialog from "../components/ModpackUpdateDialog.vue";
 import { errKey, errText, locale, t } from "../i18n";
+import { normalizeInstance, sameForm } from "../form-normalize";
 
 // 版本管理 → 管理：单个版本的 Java / 内存 / 参数、模组、存档
 const route = useRoute();
@@ -77,7 +78,10 @@ const javas = ref<JavaInstall[]>([]);
 const memory = ref<MemoryInfo | null>(null);
 const saving = ref(false);
 const refreshingPack = ref(false);
-const dirty = computed(() => !!info.value && !!form.value && JSON.stringify(form.value) !== JSON.stringify(info.value.settings));
+const dirty = computed(() => !!info.value && !!form.value && !sameForm(form.value, info.value.settings, normalizeInstance));
+const canLeave = async () => !dirty.value || saving.value || (await ask(t("common.unsavedLeave")));
+onBeforeRouteLeave(canLeave);
+onBeforeRouteUpdate((to, from) => to.params.id === from.params.id || canLeave());
 
 const globalJava = computed(() => settings.settings?.javaPath ?? t("instance.javaAuto"));
 const globalMemory = computed(() => settings.settings?.memoryMb ?? memory.value?.autoMb ?? null);
@@ -107,7 +111,7 @@ async function saveSettings() {
   message.value = null;
   const oldDir = info.value?.gameDir;
   try {
-    info.value = await api.instanceSave(id.value, { ...form.value, javaPath: form.value.javaPath || null });
+    info.value = await api.instanceSave(id.value, normalizeInstance(form.value));
     form.value = { ...info.value.settings };
     // 开关版本隔离会换游戏目录：之前读的模组、存档列表是旧目录的，切过去时重新读
     if (info.value.gameDir !== oldDir) {
@@ -447,6 +451,8 @@ watch(() => packs.revision.get(id.value), async () => {
               <input v-model.number="form.memoryMb" type="number" min="512" step="256" class="input num" /> MB
             </span>
             <span v-else class="muted small">{{ $t("instance.followGlobalMemory", { v: globalMemory ? `${globalMemory} MB` : $t("settings.auto") }) }}</span>
+            <span v-if="info.minMemoryMb" class="muted small">{{ $t("instance.packMemory", { mb: info.minMemoryMb }) }}</span>
+            <span v-if="info.minMemoryMb && form.memoryMb != null && form.memoryMb < info.minMemoryMb" class="warn small">{{ $t("instance.packMemoryLow") }}</span>
             <span v-if="memory && form.memoryMb != null && form.memoryMb > memory.totalMb * 0.8" class="warn small">{{ $t("instance.memoryWarn", { mb: memory.totalMb }) }}</span>
           </span>
         </div>

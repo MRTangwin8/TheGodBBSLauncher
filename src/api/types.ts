@@ -290,6 +290,14 @@ export interface LaunchResult {
   offline: boolean;
 }
 
+/** 玩家指定的 Java 不适合这个版本 */
+export interface JavaIssue {
+  kind: "missing" | "tooOld" | "tooNew" | "arch";
+  required: number;
+  actual: number | null;
+  path: string;
+}
+
 /** 删除版本前要告诉用户的信息 */
 export interface DeleteInfo {
   worlds: number;
@@ -613,6 +621,8 @@ export interface InstanceSettings {
 
 export interface InstanceInfo {
   settings: InstanceSettings;
+  /** 整合包建议的最少内存 */
+  minMemoryMb: number | null;
   modpack: ModpackOrigin | null;
   modpackBaseline: boolean;
   /** 这个版本运行时用的游戏目录（存档、模组都在这里） */

@@ -310,6 +310,34 @@ fn arch_usable(arch: &str, platform: &Platform) -> bool {
     arch.is_empty() || arch == platform.arch || (platform.arch == "arm64" && platform.os != "linux" && arch == "x86_64")
 }
 
+/// 这个版本要求的 Java 主版本；老版本 json 里没写，都是 8
+pub fn required_major(version: &crate::engine::meta::VersionJson) -> u32 {
+    version.java_version.as_ref().map(|j| j.major_version).unwrap_or(8)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JavaIssueKind {
+    Missing,
+    TooOld,
+    TooNew,
+    Arch,
+}
+
+/// 玩家指定的 Java 跑这个版本有没有问题。比要求更高一般能用，很多人也是故意的，所以只有要求 8 的老版本才算太新
+pub fn check_specified(required: u32, actual: Option<&JavaInstall>, platform: &Platform) -> Option<JavaIssueKind> {
+    let Some(actual) = actual else { return Some(JavaIssueKind::Missing) };
+    if !arch_usable(&actual.arch, platform) {
+        Some(JavaIssueKind::Arch)
+    } else if actual.major < required {
+        Some(JavaIssueKind::TooOld)
+    } else if required == 8 && actual.major > 8 {
+        Some(JavaIssueKind::TooNew)
+    } else {
+        None
+    }
+}
+
 /// 不用下载、可以放心直接用的 Java：主版本一致的（要 16 的 1.17 用 17 也没问题）。
 /// 更高的版本不算：Forge 和不少模组认不出太新的 Java 编译的类，会直接崩溃
 pub fn pick_exact<'a>(installs: &'a [JavaInstall], major: u32, platform: &Platform) -> Option<&'a JavaInstall> {
@@ -541,6 +569,16 @@ mod tests {
 
     fn j(major: u32, arch: &str) -> JavaInstall {
         JavaInstall { path: PathBuf::from(format!("/j{major}{arch}")), major, version: major.to_string(), arch: arch.into(), vendor: None }
+    }
+
+    #[test]
+    fn specified_java_check_distinguishes_version_and_architecture_issues() {
+        let platform = Platform { os: "windows", arch: "x86_64", os_version: String::new() };
+        assert_eq!(check_specified(17, None, &platform), Some(JavaIssueKind::Missing));
+        assert_eq!(check_specified(17, Some(&j(8, "x86_64")), &platform), Some(JavaIssueKind::TooOld));
+        assert_eq!(check_specified(8, Some(&j(17, "x86_64")), &platform), Some(JavaIssueKind::TooNew));
+        assert_eq!(check_specified(17, Some(&j(21, "x86_64")), &platform), None);
+        assert_eq!(check_specified(17, Some(&j(17, "x86")), &platform), Some(JavaIssueKind::Arch));
     }
 
     #[test]

@@ -13,6 +13,7 @@ const aliases = new Map([
       installVersion: (...args) => globalThis.__gameTestBridge.installVersion(...args),
       listInstalledVersions: async () => [],
       modHealth: (...args) => globalThis.__gameTestBridge.modHealth(...args),
+      javaCheck: (...args) => globalThis.__gameTestBridge.javaCheck(...args),
       launchGame: (...args) => globalThis.__gameTestBridge.launchGame(...args),
       killGame: (...args) => globalThis.__gameTestBridge.killGame(...args),
     };
@@ -20,7 +21,7 @@ const aliases = new Map([
     export const onGameLog = (callback) => { globalThis.__gameTestBridge.log = callback; };
     export const onGameExit = (callback) => { globalThis.__gameTestBridge.exit = callback; };
   `)],
-  ["../utils", moduleUrl(`export const loaderLabel = {};`)],
+  ["../utils", moduleUrl(`export const loaderLabel = {}; export const ask = (...args) => globalThis.__gameTestBridge.ask(...args);`)],
   ["../i18n", moduleUrl(`
     export const t = (key) => key;
     export const errKey = e => { try { return JSON.parse(e).i18n; } catch { return ''; } };
@@ -71,6 +72,7 @@ function setup() {
   const killed = [];
   const bridge = {
     modHealth: async () => ({ issues: [], checked: 0 }),
+    javaCheck: async () => null,
     launchGame: () => pending.promise,
     settingsStore: { settings: { lastVersion: "old-version" } },
     killGame: async (runId) => { killed.push(runId); },
@@ -114,6 +116,43 @@ test("preserves an exit and its diagnostics arriving before launch returns", asy
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("指定的 Java 不合适：问过再启动，坚持用的记住不再问", async () => {
+  const saved = new Map();
+  globalThis.localStorage = { getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: (k) => saved.delete(k) };
+  try {
+    const { store, bridge, dismissed } = setup();
+    const launched = [];
+    let asked = 0;
+    let reply = true;
+    let issue = { kind: "tooOld", required: 21, actual: 17, path: "C:/17/java.exe" };
+    bridge.javaCheck = async () => issue;
+    bridge.ask = async () => (asked++, reply);
+    bridge.launchGame = async (id, server, autoJava) => (launched.push(autoJava), result(`run${launched.length}`));
+    assert.equal(await store.launch("test-version"), true);
+    assert.deepEqual([asked, launched], [1, [true]], "同意：这次改用自动选择");
+    reply = false;
+    await store.launch("test-version");
+    assert.deepEqual([asked, launched], [2, [true, false]], "同意不算坚持，下次还问；坚持：照指定的启动");
+    await store.launch("test-version");
+    assert.deepEqual([asked, launched], [2, [true, false, false]], "坚持过就不再问");
+    issue = { ...issue, path: "C:/8/java.exe" };
+    await store.launch("test-version");
+    assert.equal(asked, 3, "换了别的 Java 要重新问");
+    issue = { kind: "missing", required: 21, actual: null, path: "C:/gone/java.exe" };
+    for (const n of [4, 5]) {
+      assert.equal(await store.launch("test-version"), false, "Java 没了又不肯自动选：不启动");
+      assert.equal(asked, n, "不启动不能记住");
+    }
+    assert.equal(launched.length, 4);
+    assert.equal(store.launching, null);
+    assert.equal(dismissed.length, 6, "不启动也要收掉任务");
+    bridge.javaCheck = async () => { throw new Error("坏了"); };
+    assert.equal(await store.launch("test-version"), true, "检查失败照常启动");
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
 
 test("launching a version remembers it after preflight, before the game starts", async () => {
   const { store, bridge, pending } = setup();

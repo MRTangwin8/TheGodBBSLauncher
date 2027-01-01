@@ -98,6 +98,7 @@ pub fn run() {
             commands::loaders::install_optifine,
             commands::java::list_java,
             commands::java::memory_info,
+            commands::java::java_check,
             commands::game::launch_game,
             commands::game::kill_game,
             commands::game::list_running,

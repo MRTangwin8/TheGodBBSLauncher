@@ -70,6 +70,8 @@ function tweakVars(t: Tweaks): Record<string, string> {
   }
   if (t.cardOpacity !== null) vars["--bg-box"] = `color-mix(in srgb, var(--bg-box-solid) ${t.cardOpacity}%, transparent)`;
   if (t.cardBlur !== null) vars["--blur"] = t.cardBlur ? `blur(${t.cardBlur}px) saturate(1.2)` : "none";
+  // 弹窗遮罩、侧栏底栏的轻微模糊不跟着滑块变，但拉到 0 就是想全关掉
+  if (t.cardBlur === 0) vars["--soft-blur"] = "none";
   if (t.font.trim()) vars["--font"] = `${/[,"']/.test(t.font) ? t.font : `"${t.font.trim()}"`}, ${FONT_FALLBACK}`;
   return vars;
 }

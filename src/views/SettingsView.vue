@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import { api, inTauri } from "../api";
 import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -14,6 +15,8 @@ import type { GameDirInfo } from "../api/types";
 import { announcementsLoading, announcementsNote, loadAnnouncements, restoreAnnouncements } from "../announcements";
 import { isStore } from "../edition";
 import { LOCALES, LOCALE_NAMES, errText, t } from "../i18n";
+import { ask } from "../utils";
+import { normalizeSettings, sameForm } from "../form-normalize";
 
 const store = useSettingsStore();
 const versions = useVersionsStore();
@@ -25,17 +28,21 @@ const probing = ref(false);
 const javas = ref<JavaInstall[]>([]);
 const scanning = ref(false);
 const memory = ref<MemoryInfo | null>(null);
+const saving = ref(false);
 
 // 切语言、点开关会立刻保存一次设置，这时表单里填了一半的内容不能丢（见 mergeForm）
-let formBase: Settings | null = null;
+const formBase = ref<Settings | null>(null);
 watch(
   () => store.settings,
   (s) => {
-    form.value = !s ? null : form.value && formBase ? mergeForm(form.value, formBase, s) : { ...s };
-    formBase = s && { ...s };
+    form.value = !s ? null : form.value && formBase.value ? mergeForm(form.value, formBase.value, s) : { ...s };
+    formBase.value = s && { ...s };
   },
   { immediate: true },
 );
+// 和表单的底稿比，不和 store 比：启动游戏会直接改 store 里的「上次启动的版本」，那不是用户在这里改的
+const dirty = computed(() => !!form.value && !!formBase.value && !sameForm(form.value, formBase.value, normalizeSettings));
+onBeforeRouteLeave(async () => !dirty.value || saving.value || (await ask(t("common.unsavedLeave"))));
 
 const dirInfo = ref<GameDirInfo | null>(null);
 const dirDialog = ref(false);
@@ -109,12 +116,6 @@ async function scanJava(force: boolean) {
   }
 }
 
-/** 空字符串 / 0 / 非数字都视为"自动" */
-function optNumber(v: unknown): number | null {
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
-}
-
 async function pickJava() {
   if (!inTauri) {
     message.value = { ok: false, text: t("gameDir.previewOnly") };
@@ -135,26 +136,23 @@ const MEMORY_MIN = 512;
 const MEMORY_MAX = 262144;
 
 async function save() {
-  if (!form.value) return;
-  const mb = optNumber(form.value.memoryMb);
+  if (!form.value || saving.value) return;
+  const next = normalizeSettings(form.value);
+  const mb = next.memoryMb;
   if (mb !== null && (mb < MEMORY_MIN || mb > MEMORY_MAX)) {
     message.value = { ok: false, text: t("settings.memoryRange", { min: MEMORY_MIN, max: MEMORY_MAX }) };
     return;
   }
+  saving.value = true;
   try {
-    await store.save({
-      ...form.value,
-      concurrency: Math.min(256, Math.max(1, Number(form.value.concurrency) || 8)),
-      javaPath: form.value.javaPath || null,
-      memoryMb: mb,
-      windowWidth: optNumber(form.value.windowWidth),
-      windowHeight: optNumber(form.value.windowHeight),
-    });
+    await store.save(next);
     if (store.settings) form.value = { ...store.settings };
     message.value = { ok: true, text: t("settings.saved") };
     versions.loadInstalled();
   } catch (e) {
     message.value = { ok: false, text: errText(e) };
+  } finally {
+    saving.value = false;
   }
 }
 
@@ -318,6 +316,7 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
           <span v-if="memory" class="muted hint">
             {{ $t("settings.memoryHint", { total: (memory.totalMb / 1024).toFixed(1), auto: memory.autoMb }) }}
           </span>
+          <span v-if="memory && form.memoryMb != null && form.memoryMb > memory.totalMb * 0.8" class="warn">{{ $t("instance.memoryWarn", { mb: memory.totalMb }) }}</span>
         </div>
       </div>
       <div class="row">
@@ -350,7 +349,8 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
       <div class="row">
         <label></label>
         <div class="field">
-          <button class="btn primary" @click="save">{{ $t("common.save") }}</button>
+          <button class="btn primary" :disabled="saving" @click="save">{{ saving ? $t("instance.saving") : $t("common.save") }}</button>
+          <span v-if="dirty" class="warn">{{ $t("common.unsaved") }}</span>
           <span v-if="message" :class="message.ok ? 'ok' : 'error-text'">{{ message.text }}</span>
         </div>
       </div>
@@ -425,6 +425,7 @@ if (inTauri) getVersion().then((v) => (appVersion.value = v));
 .dirpath { word-break: break-all; padding: 2px 6px; background: var(--bg-box-alt); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .probe { display: flex; gap: 12px; }
 .ok { color: var(--grass); }
+.warn { color: var(--gold); font-size: 12px; }
 .about p { margin: 6px 0; line-height: 1.7; }
 .section { font-size: 14px; margin: 14px 0 4px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--brown-dark); }
 .section .muted { font-size: 12px; font-weight: normal; }

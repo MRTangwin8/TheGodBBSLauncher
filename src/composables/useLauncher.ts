@@ -6,7 +6,7 @@ import { useAccountsStore } from "../stores/accounts";
 import { useGameStore } from "../stores/game";
 import { useSettingsStore } from "../stores/settings";
 import { playLaunchSound } from "../buttons";
-import { t } from "../i18n";
+import { errText, t } from "../i18n";
 
 // 选中的版本所有地方共用一份：首页下拉框里换了版本，Ctrl+Enter 启动的也要是它
 const selected = ref("");
@@ -52,6 +52,19 @@ export function useLauncher() {
     return p && p.totalFiles ? t("launch.completingFiles", { done: p.finishedFiles, total: p.totalFiles }) : t("launch.checkingFiles");
   });
 
+  const accountError = ref("");
+  /** 首页下拉框换账号。没换成时退回原来的选项：绑定的值没变，下拉框不会自己退 */
+  async function pickAccount(e: Event) {
+    const select = e.target as HTMLSelectElement;
+    accountError.value = "";
+    try {
+      await accounts.select(select.value);
+    } catch (err) {
+      accountError.value = errText(err);
+      select.value = accounts.selectedId ?? "";
+    }
+  }
+
   /** server：启动后直接进这个服务器（首页快捷按钮用） */
   async function launch(id = selected.value, server?: string | null) {
     if (!id) return;
@@ -64,5 +77,5 @@ export function useLauncher() {
     if (await game.launch(id, server)) router.push("/log");
   }
 
-  return { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, versions, accounts, game, router };
+  return { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, accountError, pickAccount, versions, accounts, game, router };
 }

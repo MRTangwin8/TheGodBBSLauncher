@@ -299,9 +299,16 @@ pub fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-/// 自动内存：物理内存的 1/4，限制在 1~4 GB，按 256MB 取整
+/// 自动内存：物理内存的 1/4，限制在 1~4 GB，取最近的 256MB 倍数（核显占掉一点的 8 GB 电脑也能分到 2 GB）
 pub fn auto_memory_mb(total_mb: u64) -> u32 {
-    ((total_mb / 4).clamp(1024, 4096) / 256 * 256) as u32
+    (((total_mb / 4).clamp(1024, 4096) + 128) / 256 * 256) as u32
+}
+
+/// 启动时给多少内存。玩家给这个版本单独设的值原样用；没设时按全局值 `base_mb`，整合包建议更多就抬高，
+/// 但抬高后最多占物理内存的 75%，不然小内存电脑会卡死或者直接起不来
+pub fn launch_memory_mb(version_mb: Option<u32>, base_mb: u32, pack_min_mb: Option<u32>, total_mb: u64) -> u32 {
+    let cap = (total_mb * 3 / 4 / 256 * 256) as u32;
+    version_mb.unwrap_or_else(|| base_mb.max(pack_min_mb.unwrap_or(0).min(cap)))
 }
 
 #[cfg(test)]
@@ -412,6 +419,17 @@ mod tests {
         assert_eq!(auto_memory_mb(2048), 1024);
         assert_eq!(auto_memory_mb(16 * 1024), 4096);
         assert_eq!(auto_memory_mb(10 * 1024), 2560);
+        assert_eq!(auto_memory_mb(7_700), 2048);
+    }
+
+    #[test]
+    fn pack_memory_does_not_override_explicit_instance_memory() {
+        assert_eq!(launch_memory_mb(Some(2048), 4096, Some(8192), 16 * 1024), 2048);
+        assert_eq!(launch_memory_mb(None, 2048, Some(8192), 16 * 1024), 8192);
+        assert_eq!(launch_memory_mb(None, 1024, Some(20_000), 8 * 1024), 6144);
+        assert_eq!(launch_memory_mb(None, 8192, Some(4096), 8 * 1024), 8192);
+        assert_eq!(launch_memory_mb(None, 7168, Some(8192), 8 * 1024), 7168, "封顶不会压低全局设置");
+        assert_eq!(launch_memory_mb(None, 2048, None, 8 * 1024), 2048);
     }
 
     #[test]

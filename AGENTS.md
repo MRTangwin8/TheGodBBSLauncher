@@ -17,7 +17,7 @@
 1. **不分发游戏文件**：所有 Minecraft 文件只从 Mojang 官方源或 BMCLAPI 镜像下载，仓库和安装包里不放任何游戏资源。
 2. **素材全部原创**：图标（`PixelIcon` / `ModernIcon`）、背景、Logo 一律用 CSS 或 SVG 自己画。不用 MCBBS 官方 Logo 或图片，也不用其他启动器（HMCL、PCL、BakaXL 等）的素材和名字。界面文案里不提其他启动器。
 3. **凭据安全**：
-   - 账号令牌经 AES-GCM 加密存在 `accounts.json`，密钥在系统钥匙串，见 `engine/auth/vault.rs`。
+   - 账号令牌经 AES-GCM 加密存在 `accounts.json`，密钥在系统钥匙串，见 `engine/auth/vault.rs`。普通账号切换、增删和离线改名先写盘，成功后才替换内存；`update_session` 因 refresh token 可能失效，保留先改内存再写盘。
    - 启动和微软换皮肤共用 `microsoft::session`，按账号加锁刷新；微软和外置登录都用 `update_session` 一起回写名字、UUID 和凭据，不能用会切换当前账号的 `upsert`。
    - 换肤或恢复默认以服务器成功为准，直接更新 Pinia 的 `skins`；`cache/skins` 的图片和模型信息成对保存，缓存失败尽量清掉两者。不要马上查询会话服务器（可能返回旧皮肤）；上传核对预览时的 SHA1，只在 401 后重试一次。
    - 不要打印令牌，不要把令牌写进日志，也不要把令牌传给前端。
@@ -117,7 +117,7 @@ src/
 - 模组体检只检查顶层依赖和顶层之间的冲突；内嵌模组仅作可能的提供者，别名不算顶层重复。体检查 4 层（Fabric / Quilt 也查清单声明的合法路径），`check_jar` 查 2 层。NeoForge 从 1.20.5 / 24w14a 起只认自己的清单；Fabric / Quilt 的点号开头文件只展示，不算已装。清单字段和条数要限长，缺前置按 ID 合并；有 Fabric / Quilt 依赖覆盖文件时，缺失、版本、冲突只警告。读失败不缓存。
 - 启动从体检开始占用版本任务，取消时释放；最多等 5 秒，只有错误才询问。有待续传清单时返回 `pending`，先继续安装。补前置只从问题文件展开，按全部启用且适用的顶层模组约束选版本，预检下载失败就重试，不更新本体；明确不满足时同项目最多另试 6 个，跨平台按 SHA1 和主 ID 去重。`mod_ids` 只额外认 Fabric 别名，文件身份用 `primary_mod_ids`。
 - 下载、批量更新和拖入共用 `engine/resources/resolve/transaction.rs`：在目标盘 `.godbbs-staging` 备齐文件，拿换入锁后复核，整批成功才清旧文件；回滚失败保留 `old`。批量更新用 `mod_update_plan` 合并前置。
-- 目录占用按实际游戏目录登记（共享目录也算）：启动用 `launching`，替换资源、维护存档用 `maintain`。资源安装、拖入、开关、删除、删截图和整合包导出全程持有 `writing_instance`，可与启动、维护共存，和交换目录的 `Exclusive` 双向互斥；长任务另用 `begin_task` 防迁移。
+- 目录占用按实际游戏目录登记（共享目录也算）：启动用 `launching`，替换资源、维护存档用 `maintain`。存档备份、恢复、删备份用 `maintain_worlds`，在 `maintain` 之外再互斥，两个守卫都要拿。资源安装、拖入、开关、删除、删截图和整合包导出全程持有 `writing_instance`，可与启动、维护共存，和交换目录的 `Exclusive` 双向互斥；长任务另用 `begin_task` 防迁移。
 - 拖入由 `dropin.rs` 按内容识别，安装时复查暂存副本、主模组 id 和替换清单，不能信前端给的类型或路径。浏览器加 `?mockDrop` 看混合拖入。
 - `src/mod-names.json` 每行一条 `{ en, slugs, zh, alias }`，中文名唯一，平台 slug 全小写，未知可留空数组；核对后追加并跑 `tests/mod-search.test.mjs`。表随 `mod-search.ts` 按需加载。
 
@@ -151,10 +151,13 @@ src/
 - **真实 MC 版本**：改过名、复制出来的原版从名字看不出版本，用 `base_minecraft_version`（先读 `godbbsMcVersion` 字段，再读 jar 里的 `version.json`），不要自己从 id 猜。
 - **配置类 JSON** 一律用 `engine/fsutil.rs`：`write_atomic` 先写同目录短临时名 `.<UUID>.tmp` 再改名；`read_json` 读不懂时把原文件另存成 `.broken`，不会悄悄用默认值盖掉。
 - **关闭窗口**：有任务在跑时后端拦下关闭、发 `close-requested`，界面问过用户后调 `close_answer`。应用内更新在下载完、安装前还会再查一次有没有任务或游戏在跑。
+- 设置页和版本启动设置有未保存改动时，离开页面前用 `ask` 确认；有没有改动用 `form-normalize.ts` 按保存后的写法比。
 
 ### 启动规则
 - 复制按键依次看真实 MC 版本、JSON 的 `jar`、客户端 `world_version`、目标设置，无法判断新旧就拒绝。持有目标目录 `maintain`，先备份再按字节合并。不带来源语言，目标缺 `lang` 时按 `gameLanguage` 和版本补。1.13+ 目标数据版本低于 1631 或无有效版本且含数字键码时，转换剩余键、语言转小写并写 1631，后续交给游戏升级；已有 ≥1631 的版本保留，无版本且无数字键码才补客户端 `world_version`（取不到用 1631）。旧版目标遇到新键名则转回数字并去掉 `version`，剩余键无法转换时删行，不计入复制数。
 - **Java**：优先用主版本号正好的；没有就下载；下载失败才退而用更高版本的 Java。64 位系统上不用 32 位 Java。自己下载的运行时带完成标记，没标记的当作没装好。
+- 内存见 `launch_memory_mb`：版本单独设的值原样用；没设时整合包的建议可以抬高全局值，抬高后最多占物理内存的 75%。
+- 启动前用 `java_check` 检查玩家指定的 Java（自动选择的不查）：不合适就问，同意则带 `autoJava` 只在这次改用自动选择；坚持用指定的会记住，不再问。检查失败或超时照常启动。
 - **natives 只解压旧格式的**（1.18 及以前）：1.19 起的 `:natives-xxx` 独立库和官方启动器一样不解压，由 LWJGL 自己解到临时目录。多解一份会让 LWJGL 改用这份刚生成的文件，被杀毒软件扫描占住时游戏直接崩。
 - **登录服务器连不上**（`Error::is_transient()`：网络错误、5xx、429）时用上次的登录信息离线启动，`LaunchResult.offline = true`，日志页会提示；明确的登录失效才要求重新登录。
 

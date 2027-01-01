@@ -14,6 +14,7 @@ import CommunitySources from "../components/CommunitySources.vue";
 import ModpackVersionDialog from "../components/ModpackVersionDialog.vue";
 import { browseCommunity } from "../community";
 import { errText, locale, t } from "../i18n";
+import { isChineseModQuery } from "../mod-query";
 
 const versions = useVersionsStore();
 const game = useGameStore();
@@ -165,7 +166,7 @@ async function search() {
   error.value = null;
   const original = query.value;
   const chosen = choice.value;
-  const chinese = kind.value === "mod" && /\p{Script=Han}/u.test(original);
+  const chinese = kind.value === "mod" && isChineseModQuery(original, locale.value);
   suggestEnglish.value = false;
   translated.value = "";
   try {

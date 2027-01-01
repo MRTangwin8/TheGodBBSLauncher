@@ -128,6 +128,7 @@ pub struct AppState {
     /// 有任务时点了关闭，界面正在问用户要不要关，见 `settings::on_close_requested`
     pub closing: AtomicBool,
     directory_uses: Arc<DirectoryUses>,
+    world_uses: Arc<DirectoryUses>,
 }
 
 /// 商店版（MSIX）往 AppData 写的文件会被重定向到应用私有目录：启动器自己读得到，
@@ -217,6 +218,7 @@ impl AppState {
             multiplayer: Mutex::new(None),
             closing: AtomicBool::new(false),
             directory_uses: Arc::default(),
+            world_uses: Arc::default(),
         }
     }
 
@@ -246,6 +248,15 @@ impl AppState {
             return Err(busy);
         }
         Ok(guard)
+    }
+
+    /// 备份、恢复、删备份：除了和游戏互斥，彼此也不能同时进行。两个守卫都要持有到后台线程收尾
+    async fn maintain_worlds(&self, dir: &std::path::Path) -> crate::engine::Result<(DirectoryGuard, DirectoryGuard)> {
+        use crate::engine::Error;
+        let guard = self.maintain(dir, Error::coded("worldBusy", &[], "游戏正在启动或运行，请先退出游戏再处理存档备份")).await?;
+        let worlds = self.world_uses.enter(dir, Use::Exclusive)
+            .ok_or_else(|| Error::coded("worldTask", &[], "这个版本的存档正在备份或恢复，请等它完成"))?;
+        Ok((guard, worlds))
     }
 
     /// 启动 / 安装类命令开头调用：迁移游戏目录时拒绝
@@ -305,6 +316,28 @@ mod tests {
         let vault = crate::engine::auth::vault::Vault::from_key(&[0; 32]);
         let accounts = AccountStore::load(dir.join("accounts.json"), vault);
         AppState::new(Settings::default(), dir.join("settings.json"), dir.to_owned(), accounts)
+    }
+
+    #[tokio::test]
+    async fn world_tasks_exclude_each_other_and_the_game() {
+        use crate::engine::Error;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let state = test_state(dir);
+        let other = || Error::Other("占用".into());
+        let task = state.maintain_worlds(dir).await.unwrap();
+        assert!(matches!(state.maintain_worlds(dir).await, Err(Error::Coded { key: "worldTask", .. })), "不能同时备份和恢复");
+        assert!(state.launching(dir).is_err(), "处理存档时不能启动游戏");
+        assert!(state.maintain_worlds(&dir.join("other")).await.is_ok(), "别的版本不受影响");
+        assert!(state.maintain(dir, other()).await.is_ok(), "改服务器列表、复制按键不受影响");
+        drop(task);
+        let launch = state.launching(dir).unwrap();
+        assert!(matches!(state.maintain_worlds(dir).await, Err(Error::Coded { key: "worldBusy", .. })), "启动途中不能处理存档");
+        state.games.lock().await.insert("run".into(), RunningGame { game_dir: launch.dir.clone(), version_id: "a".into(), kill: None });
+        drop(launch);
+        assert!(matches!(state.maintain_worlds(dir).await, Err(Error::Coded { key: "worldBusy", .. })), "游戏运行时不能处理存档");
+        state.games.lock().await.clear();
+        assert!(state.maintain_worlds(dir).await.is_ok());
     }
 
     #[tokio::test]

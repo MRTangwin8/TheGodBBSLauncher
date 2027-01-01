@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api } from "../api";
-import type { ModpackPreview } from "../api/types";
+import type { MemoryInfo, ModpackPreview } from "../api/types";
 import { useVersionsStore } from "../stores/versions";
 import { useModpackStore } from "../stores/modpack";
 import { loaderLabel, reservedVersionName } from "../utils";
@@ -19,17 +19,20 @@ const router = useRouter();
 const preview = ref<ModpackPreview | null>(null);
 const error = ref<string | null>(null);
 const name = ref("");
+const memory = ref<MemoryInfo | null>(null);
 
 const formatLabel = { modrinth: "Modrinth (.mrpack)", curseforge: "CurseForge", mcbbs: "MCBBS" };
 const fileName = computed(() => props.path.split(/[\\/]/).pop());
 
 onMounted(async () => {
+  const memoryPromise = api.memoryInfo().catch(() => null);
   try {
     preview.value = await api.modpackPreview(props.path);
     name.value = preview.value.suggestedName;
   } catch (e) {
     error.value = errText(e);
   }
+  memory.value = await memoryPromise;
 });
 
 const nameError = computed(() => {
@@ -84,6 +87,9 @@ async function start() {
             <dt>{{ $t("modpackImport.files") }}</dt><dd>{{ $t("modpackImport.fileCounts", { download: preview.info.fileCount, bundled: preview.info.overrideCount }) }}</dd>
             <dt v-if="preview.info.minMemoryMb">{{ $t("modpackImport.memory") }}</dt><dd v-if="preview.info.minMemoryMb">{{ $t("modpackImport.minMemory", { mb: preview.info.minMemoryMb }) }}</dd>
           </dl>
+          <p v-if="memory && preview.info.minMemoryMb && preview.info.minMemoryMb > memory.totalMb * 0.75" class="mod-tip warn">
+            {{ $t("modpackImport.memoryWarn", { mb: preview.info.minMemoryMb, total: memory.totalMb }) }}
+          </p>
           <div v-for="w in preview.info.warnings" :key="w" class="mod-tip warn">{{ $t("common.modTip") }}{{ errText(w) }}</div>
           <div class="name-row">
             <label>{{ $t("install.name") }}</label>

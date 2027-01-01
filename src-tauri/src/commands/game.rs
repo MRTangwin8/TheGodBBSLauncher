@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use super::java::{ensure_java, total_memory_mb};
 use super::versions::INSTALL_PROGRESS_EVENT;
 use super::{AppState, RunningGame};
-use crate::config::{auto_memory_mb, split_args};
+use crate::config::{auto_memory_mb, launch_memory_mb, split_args};
 use crate::engine::auth::{microsoft, yggdrasil, AccountKind, LaunchAuth};
 use crate::engine::auth::redact::LogRedactor;
 use crate::engine::crash::{self, CrashAnalysis};
@@ -167,17 +167,18 @@ pub async fn launch_game(
     version_id: String,
     server: Option<String>,
     game_language: Option<String>,
+    auto_java: Option<bool>,
 ) -> Result<LaunchResult> {
     let state: &AppState = &state;
     // 补文件、下 Java 的阶段可以取消；游戏一旦启动就不受影响（见 JobGuard::run）
     super::versions::start_install(state, &version_id, true).await?;
     let job = state.cancellable(&version_id);
-    let result = job.run(prepare_and_launch(app, state, version_id.clone(), server, game_language)).await;
+    let result = job.run(prepare_and_launch(app, state, version_id.clone(), server, game_language, auto_java.unwrap_or(false))).await;
     state.installing.lock().await.remove(&version_id);
     result
 }
 
-async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String, server: Option<String>, game_language: Option<String>) -> Result<LaunchResult> {
+async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String, server: Option<String>, game_language: Option<String>, auto_java: bool) -> Result<LaunchResult> {
     // 补文件、下 Java 这段时间游戏还没登记进 games，靠它挡住迁移；返回前游戏已经登记
     let _task = state.begin_task()?;
     let settings = state.settings.read().await.clone();
@@ -239,7 +240,7 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
     let inst = instance::load(&game, &version.id);
 
     // Java：版本自己的 → 全局设置的 → 自动选择
-    let java_path = match inst.java_path.as_ref().or(settings.java_path.as_ref()) {
+    let java_path = match (!auto_java).then(|| inst.java_path.as_ref().or(settings.java_path.as_ref())).flatten() {
         Some(p) => p.clone(),
         None => ensure_java(state, &version, &downloader, reporter(Stage::Java)).await?,
     };
@@ -273,11 +274,12 @@ async fn prepare_and_launch(app: AppHandle, state: &AppState, version_id: String
         // 写不进去也不影响启动，游戏会用默认的英文
         let _ = launch::options::seed_language(&game_dir, lang, version.release_time.as_deref());
     }
-    let memory = inst.memory_mb.or(settings.memory_mb).unwrap_or_else(|| auto_memory_mb(total_memory_mb()));
+    let base_memory = settings.memory_mb.unwrap_or_else(|| auto_memory_mb(total_memory_mb()));
+    let memory = launch_memory_mb(inst.memory_mb, base_memory, inst.min_memory_mb, total_memory_mb());
     let opts = LaunchOptions {
         java: java_path,
         game_dir,
-        memory_mb: memory.max(inst.min_memory_mb.unwrap_or(0)),
+        memory_mb: memory,
         extra_jvm_args: split_args(&settings.jvm_args).into_iter().chain(inst.jvm_args.iter().cloned()).collect(),
         extra_game_args: split_args(&settings.game_args).into_iter().chain(inst.game_args.iter().cloned()).chain(server_args).collect(),
         resolution: settings.window_width.zip(settings.window_height),

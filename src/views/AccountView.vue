@@ -138,7 +138,19 @@ async function saveRename() {
 
 async function remove(id: string, name: string) {
   if (!(await ask(t("account.confirmDelete", { name })))) return;
-  await store.remove(id);
+  try {
+    await store.remove(id);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function selectAccount(id: string) {
+  try {
+    await store.select(id);
+  } catch (e) {
+    fail(e);
+  }
 }
 
 // 商店版只能用正版账号，不显示另外两种
@@ -159,7 +171,7 @@ const tabs = computed(() =>
               :key="a.id"
               class="acc-row"
               :class="{ current: a.id === store.selectedId }"
-              @click="store.select(a.id)"
+              @click="selectAccount(a.id)"
             >
               <td class="head-cell"><AccountAvatar :account="a" :size="32" /></td>
               <td>

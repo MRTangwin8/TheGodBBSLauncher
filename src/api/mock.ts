@@ -264,6 +264,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     quick_run_program: () => undefined,
     instance_info: () => ({
       settings: { isolated: packs.has(String(args?.versionId)), javaPath: null, memoryMb: null, jvmArgs: packs.get(String(args?.versionId))?.version === "6.5.0" ? "-XX:+UseG1GC" : "", gameArgs: "", ...instanceSettings },
+      minMemoryMb: null,
       modpack: packs.get(String(args?.versionId)) ?? null,
       modpackBaseline: packs.get(String(args?.versionId))?.baseline ?? false,
       gameDir: "C:\\Users\\Steve\\GodBBSLauncher\\.minecraft\\versions\\" + String(args?.versionId ?? ""),
@@ -549,6 +550,7 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
       ],
     }),
     memory_info: () => ({ totalMb: 16384, autoMb: 4096 }),
+    java_check: () => null,
     mp_status: () => ({ supported: true, installed: mp.installed, version: "0.4.2", running: mp.mode !== null, state: mp.mode ? mpState() : null }),
     mp_install: () => new Promise((r) => setTimeout(() => r(void (mp.installed = true)), 1200)),
     mp_host: () => ((mp.mode = "host"), (mp.since = Date.now()), mpState()),

@@ -14,7 +14,7 @@ import { useButtons } from "../../buttons";
 import { confirmKill } from "../../composables/killGame";
 import { errText, t } from "../../i18n";
 
-const { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, versions, accounts, game, router } = useLauncher();
+const { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, accountError, pickAccount, versions, accounts, game, router } = useLauncher();
 const settings = useSettingsStore();
 const { launchLabel, launchClass, launchStyle } = useButtons();
 
@@ -58,7 +58,7 @@ function openFolder() {
                 v-if="accounts.accounts.length"
                 :value="accounts.selectedId ?? ''"
                 class="picker-select"
-                @change="accounts.select(($event.target as HTMLSelectElement).value)"
+                @change="pickAccount"
               >
                 <option v-for="a in accounts.accounts" :key="a.id" :value="a.id">{{ $t("quickLaunch.accountOption", { name: a.name, kind: accountKind(a.kind) }) }}</option>
               </select>
@@ -75,6 +75,7 @@ function openFolder() {
             <a @click="router.push('/versions')"><PixelIcon name="versions" :size="12" /> {{ $t("nav.versions") }}</a>
           </div>
           <QuickButtons />
+          <p v-if="accountError" class="error-text small">{{ accountError }}</p>
           <p v-if="game.error && !game.launching" class="error-text small">{{ $t("common.launchFailed", { err: errText(game.error) }) }}</p>
         </div>
 

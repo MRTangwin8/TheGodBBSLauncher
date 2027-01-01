@@ -115,6 +115,8 @@ const en: typeof zhCN = {
     systemBrowser: "Open in browser",
   },
   common: {
+    unsaved: "There are unsaved changes",
+    unsavedLeave: "You have unsaved changes. Leave and discard them?",
     vanilla: "Vanilla",
     launchFailed: "Launch failed: {err}",
     expand: "Expand",
@@ -212,6 +214,12 @@ const en: typeof zhCN = {
     filesFailed: "{n} file(s) failed to download: {reason}",
   },
   launch: {
+    javaIssue: {
+      tooOld: "This version needs Java {required}, but you selected Java {actual}. It will probably fail to start.\n{path}\n\nOK: pick Java automatically this time. Cancel: use the one you selected and don't ask again.",
+      tooNew: "This version was made for Java {required}, but you selected Java {actual}. It will probably fail to start.\n{path}\n\nOK: pick Java automatically this time. Cancel: use the one you selected and don't ask again.",
+      arch: "The Java you selected doesn't match this computer's architecture (it is probably 32-bit). It will probably fail to start.\n{path}\n\nOK: pick Java automatically this time. Cancel: use the one you selected and don't ask again.",
+      missing: "The Java you selected can't be found or no longer works.\n{path}\n\nOK: pick Java automatically this time. Cancel: don't launch.",
+    },
     killConfirm: "Force-stopping the game gives it no chance to save: progress since the last autosave will be lost. If you can, quit from inside the game instead.\n\nForce-stop it anyway?",
     offline: "The sign-in server can't be reached, so the game was started offline with your last sign-in. Singleplayer works; servers that verify accounts won't let you in.",
     shortcutGone: "The version this shortcut points to, “{id}”, no longer exists. It may have been renamed or deleted",
@@ -417,6 +425,7 @@ const en: typeof zhCN = {
     cleanup: "Once the new instance and worlds work correctly, you can delete the old instance under Versions.",
   },
   modpackImport: {
+    memoryWarn: "This modpack recommends at least {mb} MB of memory, but this computer only has {total} MB. It may run very slowly or not start at all.",
     job: "Modpack {name}",
     reading: "Reading modpack…",
     unnamed: "Untitled modpack",
@@ -900,6 +909,8 @@ const en: typeof zhCN = {
     skipped: "Skipped invalid or unmappable keys and modifiers the target does not support.", backup: "Any previous settings were backed up to options.txt.bak.",
   },
   instance: {
+    packMemory: "The modpack recommends at least {mb} MB. Unless you set your own value, the launcher allocates as close to it as it can",
+    packMemoryLow: "Lower than the modpack recommends; the game may run out of memory",
     tab: { settings: "Launch settings", mods: "Mods", resourcepacks: "Resource packs", shaders: "Shaders", saves: "Worlds", servers: "Servers", screenshots: "Screenshots" },
     packs: {
       search: {
@@ -1112,6 +1123,7 @@ const en: typeof zhCN = {
     optionsWrite: "Could not write {name}. Check permissions and available disk space: {reason}",
     maintaining: "The launcher is working on world backups, editing the server list or replacing resources. Wait for it to finish before launching the game.",
     worldBusy: "The game is starting or running. Quit the game before managing world backups.",
+    worldTask: "This version's worlds are being backed up or restored. Wait for it to finish.",
     serversBusy: "The game is starting or running. Quit it before editing the server list so your changes are saved.",
     serversChanged: "The server list has changed, possibly in the game. Refresh it and try again.",
     resource: {

@@ -11,7 +11,7 @@ use super::vault::Vault;
 use super::{Account, AccountKind, Secret};
 use crate::engine::{Error, Result};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountsFile {
     #[serde(default)]
@@ -50,8 +50,8 @@ impl AccountStore {
         Self { path, vault, data, locks: HashMap::new() }
     }
 
-    fn save(&self) -> Result<()> {
-        crate::engine::fsutil::write_atomic(&self.path, serde_json::to_string_pretty(&self.data)?)?;
+    fn save_data(&self, data: &AccountsFile) -> Result<()> {
+        crate::engine::fsutil::write_atomic(&self.path, serde_json::to_string_pretty(data)?)?;
         Ok(())
     }
 
@@ -83,15 +83,16 @@ impl AccountStore {
         account.name = name.to_owned();
         account.uuid = uuid.to_owned();
         self.data.secrets.insert(id.to_owned(), sealed);
-        self.save()
+        // 刷新后旧的 refresh token 可能已经作废，写盘失败时也要在内存里留住新令牌。
+        self.save_data(&self.data)
     }
 
     /// 新增或更新（同类型、同 UUID、同服务器视为同一个账号），并设为当前账号
     pub fn upsert(&mut self, mut account: Account, secret: Option<&Secret>) -> Result<Account> {
         // 先加密：失败时账号列表保持原样
         let sealed = secret.map(|s| serde_json::to_string(s).map_err(Error::from).and_then(|j| self.vault.encrypt(&j))).transpose()?;
-        if let Some(existing) = self
-            .data
+        let mut next = self.data.clone();
+        if let Some(existing) = next
             .accounts
             .iter_mut()
             .find(|a| a.kind == account.kind && a.uuid == account.uuid && a.server == account.server)
@@ -99,37 +100,42 @@ impl AccountStore {
             account.id = existing.id.clone();
             *existing = account.clone();
         } else {
-            self.data.accounts.push(account.clone());
+            next.accounts.push(account.clone());
         }
         if let Some(blob) = sealed {
-            self.data.secrets.insert(account.id.clone(), blob);
+            next.secrets.insert(account.id.clone(), blob);
         }
-        self.data.selected = Some(account.id.clone());
-        self.save()?;
+        next.selected = Some(account.id.clone());
+        self.save_data(&next)?;
+        self.data = next;
         Ok(account)
     }
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
-        self.locks.remove(id);
-        self.data.accounts.retain(|a| a.id != id);
-        self.data.secrets.remove(id);
-        if self.data.selected.as_deref() == Some(id) {
-            self.data.selected = self.data.accounts.first().map(|a| a.id.clone());
+        let mut next = self.data.clone();
+        next.accounts.retain(|a| a.id != id);
+        next.secrets.remove(id);
+        if next.selected.as_deref() == Some(id) {
+            next.selected = next.accounts.first().map(|a| a.id.clone());
         }
-        self.save()
+        self.save_data(&next)?;
+        self.data = next;
+        self.locks.remove(id);
+        Ok(())
     }
 
     /// 离线账号改名。UUID 不变，单人存档里的背包、位置都还认得；离线服务器按名字算 UUID，会当成新玩家
     pub fn rename_offline(&mut self, id: &str, name: &str) -> Result<Account> {
-        let account = self
-            .data
+        let mut next = self.data.clone();
+        let account = next
             .accounts
             .iter_mut()
             .find(|a| a.id == id && a.kind == AccountKind::Offline)
             .ok_or_else(|| Error::Other("找不到这个离线账号".into()))?;
         account.name = name.to_string();
         let account = account.clone();
-        self.save()?;
+        self.save_data(&next)?;
+        self.data = next;
         Ok(account)
     }
 
@@ -137,8 +143,11 @@ impl AccountStore {
         if !self.data.accounts.iter().any(|a| a.id == id) {
             return Err(Error::Other("账号不存在".into()));
         }
-        self.data.selected = Some(id.to_string());
-        self.save()
+        let mut next = self.data.clone();
+        next.selected = Some(id.to_string());
+        self.save_data(&next)?;
+        self.data = next;
+        Ok(())
     }
 
     pub fn secret(&self, id: &str) -> Result<Option<Secret>> {
@@ -226,5 +235,19 @@ mod tests {
         let b = s.upsert(acc("B", "u2"), None).unwrap();
         s.remove(&b.id).unwrap();
         assert_eq!(s.list().selected.as_deref(), Some(a.id.as_str()));
+    }
+
+    #[test]
+    fn failed_account_writes_leave_memory_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut s = AccountStore::load(path, Vault::from_key(&[1; 32]));
+        let a = s.upsert(acc("A", "u1"), None).unwrap();
+        let b = s.upsert(acc("B", "u2"), None).unwrap();
+        s.path = dir.path().to_path_buf();
+        assert!(s.select(&a.id).is_err());
+        assert_eq!(s.list().selected.as_deref(), Some(b.id.as_str()));
+        assert!(s.remove(&a.id).is_err());
+        assert!(s.get(&a.id).is_some());
     }
 }

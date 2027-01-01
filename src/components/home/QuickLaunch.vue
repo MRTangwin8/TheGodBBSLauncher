@@ -9,7 +9,7 @@ import { errText } from "../../i18n";
 
 // 经典论坛首页的「快速启动」版块
 const { launchLabel, launchClass, launchStyle } = useButtons();
-const { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, versions, accounts, game, router } = useLauncher();
+const { selected, byRecent, current, runningRun, launchingThis, launchStage, launch, accountError, pickAccount, versions, accounts, game, router } = useLauncher();
 </script>
 
 <template>
@@ -29,7 +29,7 @@ const { selected, byRecent, current, runningRun, launchingThis, launchStage, lau
         v-if="accounts.accounts.length"
         :value="accounts.selectedId ?? ''"
         class="input pick account"
-        @change="accounts.select(($event.target as HTMLSelectElement).value)"
+        @change="pickAccount"
       >
         <option v-for="a in accounts.accounts" :key="a.id" :value="a.id">{{ $t("quickLaunch.accountOption", { name: a.name, kind: accountKind(a.kind) }) }}</option>
       </select>
@@ -43,6 +43,7 @@ const { selected, byRecent, current, runningRun, launchingThis, launchStage, lau
         {{ launchingThis ? launchStage : accounts.selected ? `▶ ${launchLabel}` : $t("quickLaunch.addAccount") }}
       </button>
     </div>
+    <div v-if="accountError" class="meta error-text">{{ accountError }}</div>
     <div v-if="versions.installed.length" class="quick-extra"><QuickButtons /></div>
     <div v-if="current && versions.installed.length" class="meta muted">
       {{ current.loader ? loaderLabel[current.loader] : $t("common.vanilla") }}{{ current.mcVersion && current.mcVersion !== current.id ? ` · MC ${current.mcVersion}` : "" }}

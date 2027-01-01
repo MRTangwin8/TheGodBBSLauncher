@@ -24,7 +24,7 @@ async function setup(file, expose, api, props = {}, game = { running: [] }) {
     api, useGameStore: () => game, useRoute: () => ({ query: {} }), useRouter: () => ({}),
     useVersionsStore: () => ({ installed: [{ id: "A" }], loadInstalled: async () => {} }),
     useSettingsStore: () => ({ load: async () => {} }), onMigrateProgress: async () => () => {},
-    locale: vue.ref("en"), t: key => key, errText: String, errKey: e => JSON.parse(e).i18n, ask: async () => true,
+    locale: vue.ref("en"), t: key => key, errText: String, errKey: e => JSON.parse(e).i18n, ask: async () => true, isChineseModQuery: () => false,
   };
   const imports = name => name === "vue" ? { ...vue, onMounted: fn => mounted.push(fn), onUnmounted() {} } : mocks;
   const run = new Function("require", "exports", "defineProps", "defineEmits", `${outputText}\nreturn { ${expose} };`);

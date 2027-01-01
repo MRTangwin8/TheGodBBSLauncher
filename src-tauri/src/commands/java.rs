@@ -7,9 +7,33 @@ use tauri::State;
 use super::AppState;
 use crate::config::auto_memory_mb;
 use crate::engine::download::{Downloader, Progress};
-use crate::engine::java::{self, JavaInstall};
+use crate::engine::install::GameDir;
+use crate::engine::instance;
+use crate::engine::java::{self, JavaInstall, JavaIssueKind};
 use crate::engine::meta::{Platform, VersionJson};
 use crate::engine::Result;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaIssue {
+    pub kind: JavaIssueKind,
+    pub required: u32,
+    pub actual: Option<u32>,
+    pub path: PathBuf,
+}
+
+/// 启动前看看玩家指定的 Java（版本自己的或全局的）合不合适。自动选择的不用看；版本读不出来时交给启动流程报错
+#[tauri::command]
+pub async fn java_check(state: State<'_, AppState>, version_id: String) -> Result<Option<JavaIssue>> {
+    let settings = state.settings.read().await.clone();
+    let game = GameDir::new(settings.game_dir);
+    let Ok(version) = VersionJson::resolve(&game.versions(), &version_id).await else { return Ok(None) };
+    let Some(path) = instance::load(&game, &version_id).java_path.or(settings.java_path) else { return Ok(None) };
+    let required = java::required_major(&version);
+    let actual = java::inspect(&path).await;
+    let kind = java::check_specified(required, actual.as_ref(), &Platform::current());
+    Ok(kind.map(|kind| JavaIssue { kind, required, actual: actual.map(|j| j.major), path }))
+}
 
 pub async fn cached_javas(state: &AppState, force: bool) -> Vec<JavaInstall> {
     let mut cache = state.java_cache.lock().await;
@@ -27,7 +51,7 @@ pub async fn ensure_java(
     on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
 ) -> Result<PathBuf> {
     let platform = Platform::current();
-    let major = version.java_version.as_ref().map(|j| j.major_version).unwrap_or(8);
+    let major = java::required_major(version);
     let javas = cached_javas(state, false).await;
     if let Some(j) = java::pick_exact(&javas, major, &platform) {
         return Ok(j.path.clone());

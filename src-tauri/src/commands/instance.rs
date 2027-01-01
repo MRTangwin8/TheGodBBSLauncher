@@ -24,6 +24,8 @@ use crate::engine::{Error, Result};
 #[serde(rename_all = "camelCase")]
 pub struct InstanceInfo {
     pub settings: InstanceSettings,
+    /// 整合包建议的最少内存
+    pub min_memory_mb: Option<u32>,
     pub modpack: Option<ModpackOrigin>,
     pub modpack_baseline: bool,
     /// 这个版本运行时用的游戏目录（存档、模组都在这里）
@@ -50,6 +52,7 @@ fn info(game: &GameDir, version_id: &str, global_isolate: bool) -> InstanceInfo 
     let cfg = instance::load(game, version_id);
     InstanceInfo {
         settings: cfg.settings(),
+        min_memory_mb: cfg.min_memory_mb,
         modpack: cfg.modpack.clone(),
         modpack_baseline: cfg.modpack.is_some() && crate::engine::modpack::update::Baseline::load(&game.versions().join(version_id)).is_ok(),
         game_dir: instance::game_dir(game, version_id, global_isolate).display().to_string(),
@@ -95,15 +98,11 @@ pub async fn world_backup(state: State<'_, AppState>, version_id: String, world:
     ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
     // 游戏开着时区块写了一半，备份出来可能是坏档
-    let guard = state.maintain(&dir, world_busy()).await?;
+    let guard = state.maintain_worlds(&dir).await?;
     blocking(move || {
         let _guard = guard;
         saves::backup(&dir, &world)
     }).await
-}
-
-fn world_busy() -> Error {
-    Error::coded("worldBusy", &[], "游戏正在启动或运行，请先退出游戏再处理存档备份")
 }
 
 /// 恢复会替换存档文件夹，用到同一个游戏目录的游戏都得先关掉
@@ -112,7 +111,7 @@ pub async fn world_restore(state: State<'_, AppState>, version_id: String, file:
     let _task = state.begin_task()?;
     ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
-    let guard = state.maintain(&dir, world_busy()).await?;
+    let guard = state.maintain_worlds(&dir).await?;
     blocking(move || {
         let _guard = guard;
         saves::restore(&dir, &file)
@@ -124,7 +123,7 @@ pub async fn world_backup_delete(state: State<'_, AppState>, version_id: String,
     state.ensure_not_migrating()?;
     ImportReservation::check_write(&version_id)?;
     let (_, dir, _) = locate(&state, &version_id).await?;
-    let _guard = state.maintain(&dir, world_busy()).await?;
+    let _guard = state.maintain_worlds(&dir).await?;
     saves::delete_backup(&dir, &file)
 }
 
@@ -275,7 +274,8 @@ async fn screenshot_delete_respects_exchange() {
     std::fs::write(dir.join("godbbs.json"), r#"{"isolated":true}"#).unwrap();
     let file = dir.join("screenshots/a.png");
     std::fs::write(&file, b"image").unwrap();
-    let guard = state.maintain(&dir, world_busy()).await.unwrap().exclusive(world_busy()).unwrap();
+    let busy = || Error::Other("占用".into());
+    let guard = state.maintain(&dir, busy()).await.unwrap().exclusive(busy()).unwrap();
     assert!(delete_screenshot(&state, "PhotoPack", "a.png").await.is_err());
     assert!(file.exists());
     drop(guard);

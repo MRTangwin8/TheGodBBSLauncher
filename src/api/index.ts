@@ -15,6 +15,7 @@ import type {
   ExportSummary,
   GameDirInfo,
   InstanceInfo,
+  JavaIssue,
   InstanceSettings,
   World,
   WorldBackup,
@@ -128,6 +129,7 @@ export const api = {
 
   listJava: (force = false) => call<JavaInstall[]>("list_java", { force }),
   memoryInfo: () => call<MemoryInfo>("memory_info"),
+  javaCheck: (versionId: string) => call<JavaIssue | null>("java_check", { versionId }),
 
   resourceTarget: (versionId: string, kind: ResourceKind) => call<TargetInfo>("resource_target", { versionId, kind }),
   resourceSearch: (source: ResourceSource, query: SearchQuery) => call<SearchPage>("resource_search", { source, query }),
@@ -171,8 +173,8 @@ export const api = {
 
   /** server：启动后直接进这个服务器（可选） */
   /** gameLanguage：版本第一次启动（还没有 options.txt）时给游戏设的语言 */
-  launchGame: (versionId: string, server?: string | null) =>
-    call<LaunchResult>("launch_game", { versionId, server: server ?? null, gameLanguage: minecraftLang(locale.value, navigator.languages ?? []) }),
+  launchGame: (versionId: string, server?: string | null, autoJava = false) =>
+    call<LaunchResult>("launch_game", { versionId, server: server ?? null, gameLanguage: minecraftLang(locale.value, navigator.languages ?? []), autoJava }),
   gameDirInfo: () => call<GameDirInfo>("game_dir_info"),
   dirStats: (path: string) => call<DirStats>("dir_stats", { path }),
   /** fromLegacy：把老版本默认位置里留下的数据搬到 to，而不是搬当前游戏目录 */

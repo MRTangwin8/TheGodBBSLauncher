@@ -73,7 +73,7 @@ const title = computed(() => (route.meta.title ? t(route.meta.title as string) :
   align-items: center;
   background: var(--rail-bg);
   border-right: 1px solid var(--border-soft);
-  backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: var(--blur);
 }
 .rail-drag { height: 12px; align-self: stretch; flex-shrink: 0; }
 .brand {

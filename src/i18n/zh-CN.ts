@@ -114,6 +114,8 @@ export default {
     systemBrowser: "系统浏览器",
   },
   common: {
+    unsaved: "有改动还没保存",
+    unsavedLeave: "改动还没保存，离开就会丢掉。要离开吗？",
     vanilla: "原版",
     launchFailed: "启动失败：{err}",
     expand: "展开",
@@ -211,6 +213,12 @@ export default {
     filesFailed: "{n} 个文件下载失败：{reason}",
   },
   launch: {
+    javaIssue: {
+      tooOld: "这个版本需要 Java {required}，你指定的是 Java {actual}，很可能打不开。\n{path}\n\n点「确定」这次改用自动选择；点「取消」就用你指定的，以后不再提醒。",
+      tooNew: "这个版本是按 Java {required} 做的，你指定的是 Java {actual}，很可能打不开。\n{path}\n\n点「确定」这次改用自动选择；点「取消」就用你指定的，以后不再提醒。",
+      arch: "你指定的 Java 和这台电脑的系统架构不一致（多半是 32 位的），很可能打不开。\n{path}\n\n点「确定」这次改用自动选择；点「取消」就用你指定的，以后不再提醒。",
+      missing: "你指定的 Java 找不到了，或者不能用了。\n{path}\n\n点「确定」这次改用自动选择；点「取消」先不启动。",
+    },
     killConfirm: "强制结束游戏时来不及存档，上次自动保存之后的进度会丢。能操作的话，最好在游戏里正常退出。\n\n确定要强制结束吗？",
     offline: "登录服务器暂时连不上，这次用上次的登录信息离线启动：可以玩单人，需要验证账号的服务器进不去。",
     shortcutGone: "快捷方式指向的版本「{id}」已经不在了，可能改了名或者删掉了",
@@ -416,6 +424,7 @@ export default {
     cleanup: "确认新版运行正常、存档无误后，可以在版本管理里删除旧实例。",
   },
   modpackImport: {
+    memoryWarn: "整合包建议至少 {mb} MB 内存，这台电脑一共只有 {total} MB，可能会很卡，甚至打不开。",
     job: "整合包 {name}",
     reading: "正在读取整合包…",
     unnamed: "未命名整合包",
@@ -899,6 +908,8 @@ export default {
     skipped: "跳过了无法转换、格式无效或目标不支持修饰键的按键。", backup: "如有原设置，已备份到 options.txt.bak。",
   },
   instance: {
+    packMemory: "整合包建议至少 {mb} MB；没有单独设置时，启动器会尽量按它分配",
+    packMemoryLow: "比整合包建议的少，游戏可能会内存不足",
     tab: { settings: "启动设置", mods: "模组", resourcepacks: "资源包", shaders: "光影", saves: "存档", servers: "服务器", screenshots: "截图" },
     packs: {
       search: {
@@ -1111,6 +1122,7 @@ export default {
     optionsWrite: "写入「{name}」失败，请检查文件权限和可用空间：{reason}",
     maintaining: "正在处理存档、修改服务器列表或替换资源文件，请等操作完成再启动游戏",
     worldBusy: "游戏正在启动或运行，请先退出游戏再处理存档备份",
+    worldTask: "这个版本的存档正在备份或恢复，请等它完成",
     serversBusy: "游戏正在启动或运行，请先退出游戏再改服务器列表，以免改动被覆盖",
     serversChanged: "服务器列表已经变了（可能刚在游戏里改过），刷新一下再试",
     resource: {
