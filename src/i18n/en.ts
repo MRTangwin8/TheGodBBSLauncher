@@ -214,6 +214,10 @@ const en: typeof zhCN = {
     filesFailed: "{n} file(s) failed to download: {reason}",
   },
   launch: {
+    oldSaves: {
+      move: "“{id}” used to keep its saved worlds ({n}) and settings in another folder. This version now uses its own folder, so you won't see them if you start the game as is.\n{path}\n\nOK: move them before launching. Cancel: launch without moving them and ask again next time.",
+      shared: "“{id}” used to share saved worlds with other versions. It now uses its own folder, so your previous worlds ({n}) won't appear in the game. They're still here:\n{path}\n\nYou can copy the saves folder from there if you need it. OK: launch and don't ask again. Cancel: don't launch.",
+    },
     javaIssue: {
       tooOld: "This version needs Java {required}, but you selected Java {actual}. It will probably fail to start.\n{path}\n\nOK: pick Java automatically this time. Cancel: use the one you selected and don't ask again.",
       tooNew: "This version was made for Java {required}, but you selected Java {actual}. It will probably fail to start.\n{path}\n\nOK: pick Java automatically this time. Cancel: use the one you selected and don't ask again.",
@@ -1127,6 +1131,7 @@ const en: typeof zhCN = {
     serversBusy: "The game is starting or running. Quit it before editing the server list so your changes are saved.",
     serversChanged: "The server list has changed, possibly in the game. Refresh it and try again.",
     resource: {
+      dirChanged: "The game directory has changed. Nothing was installed. Please try again.",
       precheck: "Could not download a dependency for verification. Please try again.",
       pending: "Some modpack files are still missing. Resume installation first.",
       health: "The mod check was interrupted. Try again.", exists: "A file named {name} already exists. Resolve the duplicate first.",
@@ -1181,6 +1186,8 @@ const en: typeof zhCN = {
       filesFailed: "{n} file(s) couldn't be repaired, e.g. {path}: {reason}",
       javaSpawn: "Couldn't start Java ({java}): {detail}",
       missingFile: "Missing file {path}. Repair the game files first",
+      oldSavesShared: "Other versions still use this folder, so the launcher can't move the saved worlds automatically.",
+      oldSavesMove: "Couldn't finish moving your worlds and settings from {path}: {reason}. Files that haven't been moved are still there. The rest are safe in the new folder.",
     },
     java: {
       noRuntime: "Mojang doesn't provide {component} for {platform}. Please install Java manually",
@@ -1197,7 +1204,6 @@ const en: typeof zhCN = {
       busy: "Instance in use. Close the game and wait for other tasks before retrying. Downloads are cached.",
       download: "Still missing {n} files, e.g. {path}: {reason}. Retry to reuse cached downloads.",
       space: "Not enough disk space. Copying player files requires {mb} MB free.",
-      disk: "Cannot determine free space. Check the game directory.",
       partial: "{n} modpack file(s) couldn't be downloaded, e.g. {path}: {reason}. Everything already downloaded was kept; choose “Resume” under Versions to continue",
     },
     update: {

@@ -66,6 +66,7 @@ import type {
   OptionsSource,
   OptionsCopied,
   SkinPreview,
+  OldSaves,
 } from "./types";
 import { mock } from "./mock";
 import { minecraftLang } from "../game-lang";
@@ -206,6 +207,8 @@ export const api = {
   screenshotDelete: (versionId: string, name: string) => call<void>("screenshot_delete", { versionId, name }),
   optionsSources: (versionId: string) => call<OptionsSource[]>("options_sources", { versionId }),
   copyOptions: (versionId: string, fromId: string, common: boolean) => call<OptionsCopied>("copy_options", { versionId, fromId, common, gameLanguage: minecraftLang(locale.value, navigator.languages ?? []) }),
+  oldSaves: (versionId: string) => call<OldSaves | null>("old_saves", { versionId }),
+  oldSavesMove: (versionId: string) => call<void>("old_saves_move", { versionId }),
   quickRunProgram: (path: string) => call<void>("quick_run_program", { path }),
   killGame: (runId: string) => call<void>("kill_game", { runId }),
   /** 取消下载 / 安装 / 导入 / 启动准备；jobId 就是进度浮窗里的任务 id */

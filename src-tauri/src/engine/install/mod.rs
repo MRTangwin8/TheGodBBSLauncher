@@ -577,6 +577,7 @@ pub async fn list_installed(game: &GameDir) -> Result<Vec<InstalledVersion>> {
     };
     while let Some(entry) = dir.next_entry().await? {
         let id = entry.file_name().to_string_lossy().to_string();
+        if crate::engine::modpack::update::unfinished(game, &id) { continue; }
         let Ok(text) = tokio::fs::read_to_string(game.version_json(&id)).await else {
             continue;
         };

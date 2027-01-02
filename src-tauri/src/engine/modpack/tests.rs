@@ -28,6 +28,26 @@ const MRPACK_INDEX: &str = r#"{
 }"#;
 
 #[tokio::test]
+async fn mrpack_keeps_first_download_per_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = ResourceApi { client: reqwest::Client::new(), curseforge_key: None };
+    for path in ["mods/sodium.jar", "mods/Sodium.jar"] {
+        let mut index: Value = serde_json::from_str(MRPACK_INDEX).unwrap();
+        let mut second = index["files"][0].clone();
+        second["path"] = path.into();
+        second["hashes"]["sha1"] = "second".into();
+        index["files"] = serde_json::json!([index["files"][0], second]);
+        let zip = make_zip(dir.path(), "dup.mrpack", vec![("modrinth.index.json", index.to_string().as_bytes())]);
+        let pack = Modpack::open(&zip).unwrap();
+        let (mut files, _) = pack.files(&api).await.unwrap();
+        let same = path == "mods/sodium.jar" || cfg!(any(windows, target_os = "macos"));
+        assert_eq!(files.len(), if same { 1 } else { 2 });
+        assert_eq!(files[0].sha1.as_deref(), Some("aaa"));
+        update::Baseline::from_pack(&pack, &mut files, None, None).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reads_mrpack_and_extracts_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let pack = make_zip(dir.path(), "a.mrpack", vec![

@@ -43,6 +43,7 @@ pub fn run() {
             let state = AppState::new(settings, config_dir.join("settings.json"), data_dir, accounts);
             *state.pending_launch.lock().unwrap_or_else(|e| e.into_inner()) = engine::shortcut::launch_arg(&std::env::args().collect::<Vec<_>>());
             app.manage(state);
+            commands::modpack::clean_unfinished(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -137,6 +138,8 @@ pub fn run() {
             commands::instance::screenshot_delete,
             commands::instance::options_sources,
             commands::instance::copy_options,
+            commands::instance::old_saves,
+            commands::instance::old_saves_move,
             commands::resources::local_compat,
             commands::resources::mod_health,
             commands::resources::mod_fix_plan,

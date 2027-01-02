@@ -83,6 +83,35 @@ export const useGameStore = defineStore("game", () => {
     }
   });
 
+  async function checkOldSaves(versionId: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const old = await Promise.race([
+      api.oldSaves(versionId).catch(() => null),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 5000); }),
+    ]);
+    clearTimeout(timer);
+    if (!old) return true;
+    const args = { id: versionId, n: old.worlds, path: old.path };
+    if (old.shared) {
+      const key = `oldSaves:${versionId}`;
+      try {
+        if (localStorage.getItem(key)) return true;
+      } catch { /* 存储不可用就每次都问 */ }
+      if (!(await ask(t("launch.oldSaves.shared", args)))) return false;
+      try { localStorage.setItem(key, "1"); } catch { /* 不影响这次启动 */ }
+      return true;
+    }
+    if (!(await ask(t("launch.oldSaves.move", args)))) return true;
+    try {
+      await api.oldSavesMove(versionId);
+      useVersionsStore().resourcesRevision++;
+      return true;
+    } catch (e) {
+      error.value = String(e);
+      return false;
+    }
+  }
+
   async function preflight(versionId: string) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -149,7 +178,8 @@ export const useGameStore = defineStore("game", () => {
     job.cancellable = false;
     launching.value = versionId;
     error.value = null;
-    if (!(await preflight(versionId))) {
+    // 搬过来的模组也要参加体检。
+    if (!(await checkOldSaves(versionId)) || !(await preflight(versionId))) {
       versions.dismiss(versionId);
       launching.value = null;
       return false;

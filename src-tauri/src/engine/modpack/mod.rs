@@ -4,7 +4,7 @@ pub mod export;
 pub mod pending;
 pub mod update;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -385,6 +385,8 @@ impl Modpack {
                 out.extend(resolve_curseforge(api, &curse).await?);
             }
         }
+        let mut seen = HashSet::new();
+        out.retain(|file| seen.insert(update::fold(&file.path)));
         Ok((out, warnings))
     }
 

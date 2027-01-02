@@ -2,7 +2,7 @@
 
 [中文](#中文) · [English](#english)
 
-更新日期 / Last updated：2026-11-06
+更新日期 / Last updated：2027-01-02
 
 ---
 
@@ -32,10 +32,11 @@
 | 安装 OptiFine | BMCLAPI 镜像（`bmclapi2.bangbang93.com`），OptiFine 官网没有可供程序调用的下载接口 | 安装 OptiFine 时，不管下载源选的是哪个 |
 | 分享日志 | mclo.gs（`api.mclo.gs`，公开的 Minecraft 日志分享网站） | 只在你点「分享日志」并确认后。上传前把令牌打码、把用户目录换成 `~`，其余内容原样上传，任何拿到链接的人都能看到 |
 | 下载 Java | Mojang 官方 Java 运行时；官方没有的平台用 Azul（`api.azul.com`、`cdn.azul.com`） | 找不到合适的 Java、需要自动下载时 |
-| 微软账号登录 | Microsoft（`login.microsoftonline.com`）、Xbox Live、Minecraft 服务（`api.minecraftservices.com`） | 添加或刷新微软账号、启动游戏时 |
+| 微软账号登录 | Microsoft（`login.microsoftonline.com`）、Xbox Live、Minecraft 服务（`api.minecraftservices.com`） | 添加或刷新微软账号、启动游戏、更换皮肤时 |
 | 外置登录 | 你自己填写的认证服务器（如 LittleSkin），以及 `authlib-injector.yushi.moe` | 只在你添加了外置登录账号时 |
 | 皮肤显示 | Mojang（`sessionserver.mojang.com`、`textures.minecraft.net`）或你的外置登录服务器 | 显示账号皮肤时 |
-| 资源中心、模组更新检查 | Modrinth（`api.modrinth.com`、`cdn.modrinth.com`）、CurseForge（填了 API Key 时用 `api.curseforge.com`，否则用 MCIM 镜像 `mod.mcimirror.top`）、苦力怕论坛资源站（`hub.klpbbs.com`） | 搜索、下载资源或检查更新时。检查更新会把本地模组文件的哈希值（SHA1 / CurseForge 指纹）发给这些平台，用来识别模组；不会上传文件本身 |
+| 更换皮肤 | Minecraft 服务（`api.minecraftservices.com`）、Mojang（`textures.minecraft.net`） | 只在你给微软账号上传皮肤或恢复默认皮肤时。上传时会发送你选的图片和手臂样式；皮肤是公开的，其他玩家都能看到。恢复默认后会下载默认皮肤的图片用来显示 |
+| 资源中心、模组和整合包 | Modrinth（`api.modrinth.com`、`cdn.modrinth.com`，连不上时改用 MCIM 镜像 `mod.mcimirror.top`）、CurseForge（填了 API Key 时用 `api.curseforge.com`，否则用 MCIM 镜像；文件从 `edge.forgecdn.net`、`mediafilez.forgecdn.net` 或镜像下载）、苦力怕论坛资源站（`hub.klpbbs.com`） | 搜索和下载资源，打开模组、资源包、光影的列表，检查更新，安装、更新模组和自动补前置，以及导入、更新、导出整合包时。为了认出本地装的是什么，会把这些资源文件的哈希值（SHA1 / CurseForge 指纹）发给这些平台；导入、关联或更新整合包时选了本地的 `.mrpack` 文件，会把它的 SHA1 发给 Modrinth。哈希值只是用来比对的指纹，文件本身不会上传 |
 | 检查启动器更新、公告 | GitHub（`api.github.com`、`github.com`、`raw.githubusercontent.com`）、jsDelivr（`cdn.jsdelivr.net`） | 每次启动时各一次，可以在设置里关掉；应用内更新从本项目的 GitHub Releases 下载 |
 | 崩溃分析规则更新 | 你在设置里填写的地址 | 只在你填了地址并点"立即更新"时 |
 | 服务器列表 | 你添加的 Minecraft 服务器，以及系统的 DNS 服务器（查询 SRV 记录） | 打开「版本管理 → 服务器」时，查询每个服务器的延迟和在线人数 |
@@ -79,10 +80,11 @@ The launcher connects directly to the following third-party services, only when 
 | OptiFine installation | The BMCLAPI mirror (`bmclapi2.bangbang93.com`); OptiFine's own site has no download API for programs | When installing OptiFine, regardless of the download source setting |
 | Log sharing | mclo.gs (`api.mclo.gs`, a public Minecraft log-sharing site) | Only when you click "Share log" and confirm. Tokens are masked and your user folder is replaced with `~` before upload; everything else is uploaded as is and anyone with the link can read it |
 | Java downloads | Mojang Java runtimes; Azul (`api.azul.com`, `cdn.azul.com`) for platforms Mojang does not cover | When no suitable Java is installed |
-| Microsoft account login | Microsoft (`login.microsoftonline.com`), Xbox Live, Minecraft services (`api.minecraftservices.com`) | When adding or refreshing a Microsoft account and when launching |
+| Microsoft account login | Microsoft (`login.microsoftonline.com`), Xbox Live, Minecraft services (`api.minecraftservices.com`) | When adding or refreshing a Microsoft account, launching the game or changing your skin |
 | Third-party (authlib-injector) login | The authentication server you enter (e.g. LittleSkin) and `authlib-injector.yushi.moe` | Only if you add such an account |
 | Skin display | Mojang (`sessionserver.mojang.com`, `textures.minecraft.net`) or your authentication server | When showing account skins |
-| Resource browser, mod update checks | Modrinth (`api.modrinth.com`, `cdn.modrinth.com`), CurseForge (`api.curseforge.com` with your own API key, otherwise the MCIM mirror `mod.mcimirror.top`), KLPBBS resource hub (`hub.klpbbs.com`) | When searching, downloading or checking for updates. Update checks send hashes of local mod files (SHA1 / CurseForge fingerprints) to identify them; the files themselves are never uploaded |
+| Changing your skin | Minecraft services (`api.minecraftservices.com`), Mojang (`textures.minecraft.net`) | Only when you upload a skin for a Microsoft account or restore the default one. Uploading sends the image you picked and the arm style; skins are public and other players can see them. Restoring the default downloads its image so the launcher can show it |
+| Resource browser, mods and modpacks | Modrinth (`api.modrinth.com`, `cdn.modrinth.com`, falling back to the MCIM mirror `mod.mcimirror.top`), CurseForge (`api.curseforge.com` with your own API key, otherwise the MCIM mirror; files come from `edge.forgecdn.net`, `mediafilez.forgecdn.net` or the mirror), KLPBBS resource hub (`hub.klpbbs.com`) | When searching for or downloading resources, opening the list of mods, resource packs or shaders, checking for updates, installing or updating mods (including automatic dependency installs), and importing, updating or exporting modpacks. To identify what is installed, hashes of those resource files (SHA1 / CurseForge fingerprints) are sent to these platforms. If you pick a local `.mrpack` file when importing, linking or updating a modpack, its SHA1 is sent to Modrinth. Hashes are only fingerprints used for matching; the files themselves are never uploaded |
 | Launcher updates, announcements | GitHub (`api.github.com`, `github.com`, `raw.githubusercontent.com`), jsDelivr (`cdn.jsdelivr.net`) | Once per start each; both can be turned off in settings. In-app updates are downloaded from this project's GitHub Releases |
 | Crash rule updates | The URL you enter in settings | Only if you set a URL and click "update" |
 | Server list | Minecraft servers you add, and your system DNS servers (SRV lookups) | When opening the Servers tab, to show latency and player counts |

@@ -310,6 +310,8 @@ export async function mock<T>(cmd: string, args?: Record<string, unknown>): Prom
     screenshot_delete: () => undefined,
     options_sources: () => !settings.isolateVersions ? [] : installed.filter((v) => v.id !== args!.versionId).map((v, i) => ({ id: v.id, keys: 38 + i, modified: v.lastPlayed })),
     copy_options: () => ({ copied: 37, skipped: 1, common: args!.common ? 9 : 0 }),
+    old_saves: () => null,
+    old_saves_move: () => undefined,
     launch_game: () => {
       if (pendingPreview && installed[0]?.id === args!.versionId) installed[0].incomplete = false;
       const runId = `mock-${Date.now()}`;

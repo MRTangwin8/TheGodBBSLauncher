@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use super::modpack::ImportReservation;
@@ -84,6 +84,32 @@ pub async fn instance_save(state: State<'_, AppState>, version_id: String, setti
 pub async fn world_list(state: State<'_, AppState>, version_id: String) -> Result<Vec<World>> {
     let (_, dir, _) = locate(&state, &version_id).await?;
     Ok(tokio::task::spawn_blocking(move || saves::list(&dir)).await.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn old_saves(state: State<'_, AppState>, version_id: String) -> Result<Option<instance::OldSaves>> {
+    let settings = state.settings.read().await.clone();
+    blocking(move || Ok(instance::old_saves(&GameDir::new(settings.game_dir), &version_id, settings.isolate_versions))).await
+}
+
+#[tauri::command]
+pub async fn old_saves_move(app: AppHandle, version_id: String) -> Result<()> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let _task = state.begin_task()?;
+        let settings = state.settings.blocking_read().clone();
+        let game = GameDir::new(settings.game_dir);
+        let Some(info) = instance::old_saves(&game, &version_id, settings.isolate_versions) else { return Ok(()) };
+        if info.shared {
+            return Err(Error::coded("launch.oldSavesShared", &[], "这个文件夹还在和其他版本共用，不能自动搬运存档。"));
+        }
+        ImportReservation::check_write(&version_id)?;
+        let old = PathBuf::from(info.path);
+        let new = instance::game_dir(&game, &version_id, settings.isolate_versions);
+        let _from = tauri::async_runtime::block_on(state.maintain_worlds(&old))?;
+        let _to = tauri::async_runtime::block_on(state.maintain_worlds(&new))?;
+        instance::move_old_saves(&old, &new)
+    }).await
 }
 
 #[tauri::command]

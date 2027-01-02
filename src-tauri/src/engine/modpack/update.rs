@@ -459,13 +459,13 @@ fn replace_world(dir: &Path, rel: &str, is_dir: bool) -> Result<()> {
     Ok(())
 }
 
-fn available(dir: &Path) -> Result<u64> {
-    let real = dir.canonicalize()?;
+fn available(dir: &Path) -> Option<u64> {
+    let real = dir.canonicalize().ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks.iter().filter_map(|d| {
         let mount = d.mount_point().canonicalize().ok()?;
         real.starts_with(&mount).then_some((mount.components().count(), d.available_space()))
-    }).max_by_key(|v| v.0).map(|v| v.1).ok_or_else(|| Error::coded("modpack.disk", &[], "无法确认目标盘的剩余空间，请检查游戏目录"))
+    }).max_by_key(|v| v.0).map(|v| v.1)
 }
 
 pub fn mark_created(dir: &Path, marker: &Path) -> Result<()> {
@@ -485,6 +485,21 @@ pub fn mark_instance(dir: &Path) -> Result<PathBuf> {
 pub fn discard_import(dir: &Path, marker: &Path) {
     // 外部程序也能换走目录，只有本次创建的标记还在才允许清理。
     if fs::remove_dir(marker).is_ok() { let _ = fs::remove_dir_all(dir); }
+}
+
+// 内容是临时实例自己的文件夹名。更新途中启动器被关掉时，靠它认出没换上去的半成品。
+const UPDATING: &str = ".modpack-updating";
+
+pub fn unfinished(game: &GameDir, id: &str) -> bool {
+    // 交换、改名或复制后即使标记还在，也不能把正式实例当成残留。
+    fs::read_to_string(game.versions().join(id).join(UPDATING)).is_ok_and(|name| name == id)
+}
+
+pub fn remove_unfinished(game: &GameDir, id: &str) {
+    let dir = game.versions().join(id);
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) && unfinished(game, id) {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 pub struct NewInstance {
@@ -508,6 +523,7 @@ impl NewInstance {
     pub fn new(game: GameDir, id: String, temp: String, token: CancelToken, progress: ProgressFn) -> Result<Self> {
         let marker = mark_instance(&game.versions().join(&temp))?;
         let work = Self { game, id, temp, token, progress, marker };
+        fs::write(work.game.versions().join(&work.temp).join(UPDATING), &work.temp)?;
         instance::save(&work.game, &work.temp, &InstanceConfig { isolated: true, ..Default::default() })?;
         Ok(work)
     }
@@ -535,6 +551,7 @@ impl NewInstance {
         next.play_id = uuid::Uuid::new_v4().to_string();
         instance::save(&self.game, &self.temp, &next)?;
         self.carry(&old, &new, &before, &after, &mut report, available)?;
+        fs::remove_file(self.game.versions().join(&self.temp).join(UPDATING))?;
         self.swap(&report.backup)?;
         // 交换前不能改原配置，交换后也只补这一项，保留未知字段。
         if let Some(id) = backup_id {
@@ -559,7 +576,7 @@ impl NewInstance {
         Ok(())
     }
 
-    fn carry(&self, old: &Baseline, new: &Baseline, before: &GameEnv, after: &GameEnv, report: &mut Report, free: impl FnOnce(&Path) -> Result<u64>) -> Result<()> {
+    fn carry(&self, old: &Baseline, new: &Baseline, before: &GameEnv, after: &GameEnv, report: &mut Report, free: impl FnOnce(&Path) -> Option<u64>) -> Result<()> {
         let dir = self.game.versions().join(&self.temp);
         let token = Some(&self.token);
         let source = self.game.versions().join(&self.id);
@@ -590,12 +607,14 @@ impl NewInstance {
         let mut present = HashSet::new();
         let mut disable = HashSet::new();
         let mut active = HashSet::new();
+        let mut disabled_names = HashSet::new();
         for (rel, src) in &files {
             check(token)?;
             let key = fold(rel);
             let enabled = key.strip_suffix(".disabled");
             let plain = enabled.unwrap_or(&key);
             if !visible_jar(plain, before) { continue; }
+            if enabled.is_some() { disabled_names.insert(key.clone()); }
             let mods = primary_mod_ids(src);
             if let Some(target) = matching(plain, &mods) {
                 present.insert(target);
@@ -607,6 +626,7 @@ impl NewInstance {
         }
         // 禁用了包里的旧版、换上自己下的新版：玩家其实在用它
         disable.retain(|p| !active.contains(p));
+        disabled_names.extend(disable.iter().map(|p| format!("{}.disabled", fold(p))));
         for (rel, entry) in &old.files {
             if !visible_jar(rel, before) { continue; }
             if let Some(target) = matching(&fold(rel), &entry.mod_ids).filter(|p| present.insert(*p)) {
@@ -656,6 +676,14 @@ impl NewInstance {
                     // 旧环境已经能用的模组可能依靠兼容层，只有新增的问题才足以禁用它。
                     if check_jar(&src, before, old_runtime.as_ref()).status != CompatStatus::Problem {
                         target.push_str(".disabled");
+                        let mut n = 2;
+                        while {
+                            let name = fold(&target);
+                            disabled_names.contains(&name) || next.contains_key(&name) || destinations.contains(&name)
+                        } {
+                            target = format!("{} ({n}).jar.disabled", &rel[..rel.len() - 4]);
+                            n += 1;
+                        }
                         report.incompatible.push(rel.clone());
                     }
                 }
@@ -667,8 +695,7 @@ impl NewInstance {
             required = required.saturating_add(size);
             plan.push((src, target, size));
         }
-        let space = free(&dir)?;
-        if required > space {
+        if free(&dir).is_some_and(|space| required > space) {
             let mb = required.div_ceil(1 << 20);
             return Err(Error::coded("modpack.space", &[("mb", &mb)], format!("目标盘空间不足，复制玩家文件还需要 {mb} MB 可用空间")));
         }
@@ -819,7 +846,7 @@ mod tests {
         }
         b.index_mods(&new, None).unwrap();
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.duplicates, ["mods/a.jar"]);
         assert_eq!(primary_mod_ids(&new.join("mods/a.jar")), ["a"]);
     }
@@ -836,7 +863,7 @@ mod tests {
         }
         a.index_mods(&new, None).unwrap();
         let mut r = Report::default();
-        work.carry(&a, &a, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &a, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.disabled, ["mods/a.jar"]);
         assert!(new.join("mods/b.jar").is_file());
         assert!(r.restored.is_empty() && r.duplicates.is_empty());
@@ -848,6 +875,47 @@ mod tests {
         fs::write(work.marker.join("scan"), "x").unwrap();
         work.swap("Backup").unwrap();
         assert!(old.is_dir());
+    }
+
+    #[tokio::test]
+    async fn unfinished_update_is_hidden_until_swap() {
+        let (_root, mut work, old, new) = setup();
+        let listed = install::list_installed(&work.game).await.unwrap();
+        assert_eq!(listed.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["Pack"]);
+        assert_eq!(fs::read_to_string(new.join(".modpack-updating")).unwrap(), "Next");
+        work.swap("Backup").unwrap();
+        assert_eq!(fs::read_to_string(old.join(".modpack-updating")).unwrap(), "Next");
+        install::copy_version(&work.game, "Pack", "Copy").unwrap();
+        remove_unfinished(&work.game, "Copy");
+        install::rename_version(&work.game, "Copy", "Renamed").unwrap();
+        remove_unfinished(&work.game, "Renamed");
+        remove_unfinished(&work.game, "Pack");
+        let listed = install::list_installed(&work.game).await.unwrap();
+        assert_eq!(listed.len(), 3);
+    }
+
+    #[test]
+    fn cleanup_rechecks_the_folder_name_before_removing() {
+        let (_root, work, _, new) = setup();
+        assert!(unfinished(&work.game, "Next"));
+        put(&new, UPDATING, "Next\n");
+        remove_unfinished(&work.game, "Next");
+        assert!(new.exists());
+        put(&new, UPDATING, "Next");
+        remove_unfinished(&work.game, "Next");
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn marker_removal_failure_aborts_swap() {
+        let (root, mut work, old, new) = setup();
+        Baseline::default().save(&old).unwrap();
+        fs::remove_file(new.join(UPDATING)).unwrap();
+        fs::create_dir(new.join(UPDATING)).unwrap();
+        assert!(work.finish(pack(root.path()).info, ModpackOrigin::default(), Baseline::default(), env(), env()).is_err());
+        drop(work);
+        assert!(!new.exists());
+        assert_eq!(fs::read(old.join("Pack.jar")).unwrap(), b"old jar");
     }
 
     #[test]
@@ -876,7 +944,7 @@ mod tests {
         a.files.insert("mods/a.jar".into(), entry(b"a"));
         let mut r = Report::default();
         let forge = GameEnv { loader: Some(LoaderKind::Forge), ..env() };
-        work.carry(&a, &b, &forge, &forge, &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &forge, &forge, &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.duplicates, ["mods/a.jar"]);
         assert_eq!(fs::read(new.join("mods/a.jar")).unwrap(), b"a");
     }
@@ -889,12 +957,12 @@ mod tests {
         put(&new, "mods/a.jar", "original");
         mod_jar(&old, "mods/a.jar", "a");
         let mut r = Report::default();
-        work.carry(&a, &a, &GameEnv { mc: "1.20".into(), ..env() }, &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &a, &GameEnv { mc: "1.20".into(), ..env() }, &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.replaced, ["mods/a.jar"]);
         assert_eq!(fs::read(new.join("mods/a.jar")).unwrap(), b"original");
         let after = GameEnv { mc: "1.22".into(), ..env() };
         let mut r = Report::default();
-        work.carry(&a, &a, &env(), &after, &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &a, &env(), &after, &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.replaced, ["mods/a.jar"]);
         assert_eq!(fs::read(new.join("mods/a.jar")).unwrap(), b"original");
     }
@@ -912,7 +980,7 @@ mod tests {
             mod_jar(&old, rel, id);
         }
         let mut r = Report::default();
-        work.carry(&Baseline::default(), &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&Baseline::default(), &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.disabled, ["mods/map.jar"]);
         assert!(r.duplicates.is_empty());
         for rel in ["mods/.backup.jar", "mods/lib.jar", "mods/x.jar"] { assert!(new.join(rel).exists()); }
@@ -924,8 +992,38 @@ mod tests {
         mod_jar(&old, "mods/mine.jar", "mine");
         let mut r = Report::default();
         let after = GameEnv { mc: "1.22".into(), ..env() };
-        work.carry(&Baseline::default(), &Baseline::default(), &env(), &after, &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&Baseline::default(), &Baseline::default(), &env(), &after, &mut r, |_| Some(u64::MAX)).unwrap();
         assert!(new.join("mods/mine.jar").exists() && r.incompatible.is_empty());
+    }
+
+    #[test]
+    fn incompatible_mod_keeps_both_disabled_copies() {
+        let (root, mut work, old, _) = setup();
+        Baseline::default().save(&old).unwrap();
+        mod_jar(&old, "mods/X.jar", "mine");
+        let original = fs::read(old.join("mods/X.jar")).unwrap();
+        put(&old, "mods/X.jar.disabled", "disabled");
+        let before = GameEnv { mc: "1.20".into(), ..env() };
+        let r = work.finish(pack(root.path()).info, ModpackOrigin::default(), Baseline::default(), before, env()).unwrap();
+        assert_eq!(r.incompatible, ["mods/X.jar"]);
+        assert!(!old.join("mods/X.jar").exists());
+        assert_eq!(fs::read(old.join("mods/X.jar.disabled")).unwrap(), b"disabled");
+        assert_eq!(fs::read(old.join("mods/X (2).jar.disabled")).unwrap(), original);
+    }
+
+    #[test]
+    fn incompatible_mod_skips_disabled_names_in_the_new_pack() {
+        let (_root, work, old, new) = setup();
+        mod_jar(&old, "mods/X.jar", "mine");
+        let mut next = Baseline::default();
+        for name in ["mods/X.jar.disabled", "mods/X (2).jar.disabled"] {
+            put(&new, name, "author");
+            next.files.insert(name.into(), entry(b"author"));
+        }
+        let before = GameEnv { mc: "1.20".into(), ..env() };
+        work.carry(&Baseline::default(), &next, &before, &env(), &mut Report::default(), |_| None).unwrap();
+        assert_eq!(fs::read(new.join("mods/X (3).jar.disabled")).unwrap(), fs::read(old.join("mods/X.jar")).unwrap());
+        for name in next.files.keys() { assert_eq!(fs::read(new.join(name)).unwrap(), b"author"); }
     }
 
     fn mod_jar(dir: &Path, rel: &str, id: &str) {
@@ -967,14 +1065,14 @@ mod tests {
         for rel in ["custom.cfg", "saves/new/data", "shaderpacks/p.zip", "resourcepacks/r.zip", "screenshots/a", "godbbs-backups/w.zip", "extra.txt"] { put(&old, rel, "mine"); }
         for rel in ["logs/latest", "crash-reports/a", "natives/lib", "natives-x/a", ".modpack-files.json", ".modpack-pending.json", ".godbbs-staging/x", ".installing", "modpack-warnings.txt"] { put(&old, rel, "skip"); }
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.replaced, ["config/changed"]);
         assert_eq!(r.conflicts, ["custom.cfg"]);
         for rel in ["config/removed", "config/same", "options.txt", "servers.dat", "saves/test/level.dat"] { assert_eq!(fs::read(new.join(rel)).unwrap(), b"edited"); }
         for rel in ["saves/new/data", "shaderpacks/p.zip", "resourcepacks/r.zip", "godbbs-backups/w.zip", "screenshots/a", "extra.txt"] { assert_eq!(fs::read(new.join(rel)).unwrap(), b"mine"); }
         assert_eq!(fs::read(new.join("unknown")).unwrap(), b"anything");
         assert_eq!(r.copied, 12);
-        assert_eq!(snapshot(&new).len(), 16);
+        assert_eq!(snapshot(&new).len(), 17);
         assert_eq!(fs::read(new.join("custom.cfg")).unwrap(), b"new");
         assert_eq!(fs::read(new.join("config/changed")).unwrap(), b"new");
         put(&new, "saves/test/level.dat", "opened");
@@ -997,7 +1095,7 @@ mod tests {
             put(&new, rel, "new");
             b.files.insert(rel.into(), entry(b"new"));
         }
-        work.carry(&a, &b, &env(), &env(), &mut Report::default(), |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut Report::default(), |_| Some(u64::MAX)).unwrap();
         for rel in a.files.keys() { assert_eq!(fs::read(new.join(rel)).unwrap(), fs::read(old.join(rel)).unwrap()); }
         assert_eq!(snapshot(&new.join("saves/W")), snapshot(&old.join("saves/W")));
         assert_eq!(fs::read(new.join("saves/New/level.dat")).unwrap(), b"new");
@@ -1015,7 +1113,7 @@ mod tests {
         b.files.insert("config/a".into(), entry(b"new"));
         put(&new, "config/a", "new");
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.replaced, ["config/a"]);
         assert_eq!(fs::read(new.join("config/a")).unwrap(), b"new");
         assert_eq!(fs::read(new.join("config/b")).unwrap(), b"edited");
@@ -1038,7 +1136,7 @@ mod tests {
         b.files.insert("config/mine".into(), entry(b"new"));
         put(&old, "MyFile", "mine");
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(new.join("mods/Gone.jar").exists(), !insensitive);
         assert_eq!(r.conflicts == ["Config/Mine"], insensitive);
         assert!(snapshot(&new).contains_key(Path::new("MyFile")));
@@ -1069,7 +1167,7 @@ mod tests {
         put(&new, "mods/unreadable.jar", "new");
         b.files.insert("mods/unreadable.jar".into(), entry(b"new"));
         let mut r = Report::default();
-        work.carry(&a, &b, &GameEnv { mc: "1.20".into(), ..env() }, &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &GameEnv { mc: "1.20".into(), ..env() }, &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.disabled, ["mods/new.jar", "mods/renamed.jar", "mods/unreadable.jar"]);
         assert!(new.join("mods/same.jar").is_file());
         assert_eq!(r.restored, ["mods/deleted2.jar"]);
@@ -1106,7 +1204,7 @@ mod tests {
         b.index_mods(&new, None).unwrap();
         assert_eq!(b.files["mods/theirs.jar"].mod_ids, ["theirs"]);
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert_eq!(r.disabled, ["mods/three.jar"]);
         assert!(new.join("mods/three.jar.disabled").is_file());
         assert!(new.join("mods/mine.jar").is_file());
@@ -1124,7 +1222,7 @@ mod tests {
         b.files.insert("mods/map-3.jar".into(), entry(b"new"));
         b.index_mods(&new, None).unwrap();
         let mut r = Report::default();
-        work.carry(&Baseline::default(), &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&Baseline::default(), &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert!(new.join("mods/map-3.jar").is_file(), "玩家正在用的模组不能被禁用");
         assert!(r.disabled.is_empty());
         assert_eq!(r.duplicates.len(), 1);
@@ -1143,7 +1241,7 @@ mod tests {
         b.index_mods(&new, None).unwrap();
         put(&old, ".fabric/remappedJars/x.jar", "cache");
         let mut r = Report::default();
-        work.carry(&a, &b, &env(), &env(), &mut r, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&a, &b, &env(), &env(), &mut r, |_| Some(u64::MAX)).unwrap();
         assert!(r.restored.is_empty());
         assert_eq!(r.duplicates, ["mods/sodium-2.jar"]);
         assert_eq!(r.copied, 0);
@@ -1161,10 +1259,19 @@ mod tests {
         link(&outside, &old.join("saves"));
         link(&old, &outside.join("loop"));
         let mut report = Report::default();
-        work.carry(&Baseline::default(), &Baseline::default(), &env(), &env(), &mut report, |_| Ok(u64::MAX)).unwrap();
+        work.carry(&Baseline::default(), &Baseline::default(), &env(), &env(), &mut report, |_| Some(u64::MAX)).unwrap();
         assert_eq!(report.copied, 1);
         put(&new, "saves/world/data", "changed");
         assert_eq!(fs::read(outside.join("world/data")).unwrap(), b"real");
+    }
+
+    #[test]
+    fn unknown_space_does_not_block_update() {
+        let (root, work, old, new) = setup();
+        put(&old, "saves/W/level.dat", "world");
+        let base = Baseline::default();
+        work.carry(&base, &base, &env(), &env(), &mut Report::default(), |_| available(&root.path().join("unmounted"))).unwrap();
+        assert_eq!(fs::read(new.join("saves/W/level.dat")).unwrap(), b"world");
     }
 
     #[test]
@@ -1184,9 +1291,10 @@ mod tests {
                 if case == "second rename" { put(&new, "Next.json", "{invalid"); }
                 work.swap("Backup")
             } else {
-                work.carry(&Baseline::default(), &Baseline::default(), &env(), &env(), &mut Report::default(), |_| Ok(if case == "space" { 0 } else { u64::MAX }))
+                work.carry(&Baseline::default(), &Baseline::default(), &env(), &env(), &mut Report::default(), |_| Some(if case == "space" { 0 } else { u64::MAX }))
             };
             assert!(result.is_err(), "{case}");
+            if case == "space" { assert!(matches!(result, Err(Error::Coded { key: "modpack.space", .. }))); }
             drop(work);
             assert_eq!(snapshot(&old), before, "{case}");
             assert_eq!(fs::read_dir(versions).unwrap().count(), 1, "{case}");
@@ -1367,6 +1475,7 @@ mod tests {
         fs::create_dir(work.game.versions().join("Pack (1)")).unwrap();
         assert_eq!(unique(&work.game, "Pack", "1/2").unwrap(), "Pack (1_2)");
         let r = work.finish(info, origin, Baseline::default(), env(), env()).unwrap();
+        assert!(!old.join(".modpack-updating").exists());
         assert!(!fs::read_dir(&old).unwrap().flatten().any(|e| e.file_type().unwrap().is_dir() && e.file_name().to_string_lossy().starts_with(".modpack-")));
         assert_eq!(r.backup, "Pack (1) (2)");
         assert_eq!(r.warnings, ["OptiFine"]);

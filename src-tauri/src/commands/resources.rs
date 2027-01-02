@@ -171,6 +171,7 @@ pub async fn resource_install(
     let _task = state.begin_task()?;
     let job = state.cancellable(&job_id);
     let (t, _write) = write_target(&state, &version_id, kind).await?;
+    plan.check_dir(&t.dir)?;
     let root = t.dir.parent().ok_or_else(|| Error::Other("找不到资源所在的游戏目录".into()))?;
     let settings = state.settings.read().await.clone();
     let downloader = Downloader::new(state.client.clone(), state.source().await, settings.concurrency)
@@ -204,6 +205,7 @@ pub async fn mod_updates(state: State<'_, AppState>, version_id: String) -> Resu
 
 #[tauri::command]
 pub async fn mod_update_plan(app: AppHandle, state: State<'_, AppState>, job_id: String, version_id: String, updates: Vec<resolve::UpdateRoot>) -> Result<InstallPlan> {
+    let _task = state.begin_task()?;
     let job = state.cancellable(&job_id);
     job.run(async {
         let t = target(&state, &version_id, ResourceKind::Mod).await?;

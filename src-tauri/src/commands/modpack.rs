@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use super::loaders::{install_game, job_reporter, loader_id_for};
 use super::AppState;
@@ -119,6 +119,24 @@ impl Drop for ImportReservation {
     fn drop(&mut self) {
         IMPORTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
+}
+
+/// 上次更新途中被关掉留下的临时实例，启动时删掉；原来的实例没有动过。
+/// 放在后台：游戏目录可能在断开的网络盘上，不能卡住启动
+pub fn clean_unfinished(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let game = GameDir::new(state.settings.blocking_read().game_dir.clone());
+        let Ok(entries) = std::fs::read_dir(game.versions()) else { return };
+        for entry in entries.flatten() {
+            let Ok(id) = entry.file_name().into_string() else { continue };
+            if !update::unfinished(&game, &id) { continue; }
+            let Ok(_name) = tauri::async_runtime::block_on(ImportReservation::building(&state, &id)) else { continue };
+            let Ok(_task) = state.begin_task() else { continue };
+            update::remove_unfinished(&game, &id);
+        }
+    });
 }
 
 async fn install_pack(state: &AppState, game: &GameDir, report: super::loaders::ReportFn, info: &ModpackInfo, name: &str) -> Result<String> {

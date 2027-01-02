@@ -220,7 +220,9 @@ jobs:
 
       - name: 生成 Release 介绍
         run: |
+          notes="docs/releases/${{ github.ref_name }}.md"
           {
+            if [ -f "$notes" ]; then cat "$notes"; echo; fi
             echo "| 系统 | 下载 |"
             echo "|---|---|"
             echo "| Windows | \`*_x64-setup.exe\`（推荐）或 \`*.msi\` |"

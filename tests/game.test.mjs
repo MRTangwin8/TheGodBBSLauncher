@@ -12,6 +12,8 @@ const aliases = new Map([
     export const api = {
       installVersion: (...args) => globalThis.__gameTestBridge.installVersion(...args),
       listInstalledVersions: async () => [],
+      oldSaves: (...args) => globalThis.__gameTestBridge.oldSaves(...args),
+      oldSavesMove: (...args) => globalThis.__gameTestBridge.oldSavesMove(...args),
       modHealth: (...args) => globalThis.__gameTestBridge.modHealth(...args),
       javaCheck: (...args) => globalThis.__gameTestBridge.javaCheck(...args),
       launchGame: (...args) => globalThis.__gameTestBridge.launchGame(...args),
@@ -71,12 +73,14 @@ function setup() {
   const dismissed = [];
   const killed = [];
   const bridge = {
+    oldSaves: async () => null,
     modHealth: async () => ({ issues: [], checked: 0 }),
     javaCheck: async () => null,
     launchGame: () => pending.promise,
     settingsStore: { settings: { lastVersion: "old-version" } },
     killGame: async (runId) => { killed.push(runId); },
     versions: {
+      resourcesRevision: 0,
       jobs: {},
       trackLaunch(versionId) {
         const job = { versionId, status: "running" };
@@ -116,6 +120,78 @@ test("preserves an exit and its diagnostics arriving before launch returns", asy
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+const oldSaves = { path: "other", worlds: 2, shared: false };
+
+test("旧存档：等待确认期间保持启动任务，搬完再体检", async () => {
+  const { store, bridge, pending } = setup();
+  const reply = deferred();
+  const calls = [];
+  bridge.oldSaves = async () => oldSaves;
+  bridge.ask = (key) => { calls.push(key); return reply.promise; };
+  bridge.oldSavesMove = async (id) => { calls.push(id); };
+  bridge.modHealth = async () => { calls.push(bridge.versions.resourcesRevision); return null; };
+  pending.resolve(result());
+  const launching = store.launch("v");
+  await tick();
+  assert.deepEqual(calls, ["launch.oldSaves.move"]);
+  assert.equal(store.launching, "v");
+  assert.equal(bridge.versions.jobs.v.status, "running");
+  reply.resolve(true);
+  assert.equal(await launching, true);
+  assert.deepEqual(calls, ["launch.oldSaves.move", "v", 1]);
+});
+
+test("旧存档：搬迁失败显示原因，清掉任务并停止启动", async () => {
+  const { store, bridge, pending } = setup();
+  bridge.oldSaves = async () => oldSaves;
+  bridge.ask = async () => true;
+  bridge.oldSavesMove = async () => { throw "搬迁失败"; };
+  pending.resolve(result());
+  assert.equal(await store.launch("v"), false);
+  assert.equal(store.error, "搬迁失败");
+  assert.equal(store.launching, null);
+  assert.deepEqual(bridge.versions.jobs, {});
+  assert.equal(bridge.versions.resourcesRevision, 0);
+});
+
+test("旧存档：取消搬迁照常启动，下次还问；检查出错照常启动", async () => {
+  const { store, bridge, pending } = setup();
+  let asked = 0;
+  bridge.oldSaves = async () => oldSaves;
+  bridge.ask = async () => { asked++; return false; };
+  pending.resolve(result());
+  assert.equal(await store.launch("v"), true);
+  assert.equal(await store.launch("v"), true);
+  bridge.oldSaves = async () => { throw new Error("检查失败"); };
+  assert.equal(await store.launch("v"), true);
+  assert.equal(asked, 2);
+  assert.equal(bridge.versions.resourcesRevision, 0);
+});
+
+test("旧存档：共享目录取消时停止，确认后记住，存储不可用仍可启动", async () => {
+  const { store, bridge, pending } = setup();
+  const saved = new Map();
+  globalThis.localStorage = { getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
+  try {
+    const asked = [];
+    bridge.oldSaves = async () => ({ ...oldSaves, shared: true });
+    bridge.ask = async (key) => asked.push(key) > 1;
+    pending.resolve(result());
+    assert.equal(await store.launch("v"), false);
+    assert.equal(store.launching, null);
+    assert.deepEqual(bridge.versions.jobs, {});
+    assert.equal(await store.launch("v"), true);
+    assert.ok(saved.has("oldSaves:v"));
+    assert.equal(await store.launch("v"), true);
+    assert.deepEqual(asked, ["launch.oldSaves.shared", "launch.oldSaves.shared"]);
+    delete globalThis.localStorage;
+    assert.equal(await store.launch("v"), true);
+    assert.equal(asked.length, 3);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
 
 test("指定的 Java 不合适：问过再启动，坚持用的记住不再问", async () => {
   const saved = new Map();
@@ -386,6 +462,7 @@ test("warnings, scan failures and a 5s timeout all allow launch; late errors sta
   bridge.modHealth = () => slow.promise;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const next = store.launch("pack");
+  await tick(); // 先等旧存档检查结束，体检才开始计时
   t.mock.timers.tick(4999);
   await tick();
   assert.equal(store.launching, "pack");
@@ -394,6 +471,19 @@ test("warnings, scan failures and a 5s timeout all allow launch; late errors sta
   slow.resolve({ issues: [issue("late")] });
   await tick();
   assert.equal(store.healthPrompt, null);
+
+  const saves = deferred();
+  bridge.oldSaves = () => saves.promise;
+  bridge.modHealth = async () => null;
+  const launch = store.launch("pack");
+  t.mock.timers.tick(4999);
+  await tick();
+  assert.equal(store.launching, "pack");
+  t.mock.timers.tick(1);
+  assert.equal(await launch, true);
+  saves.resolve(oldSaves);
+  await tick();
+  assert.equal(store.error, null);
 });
 
 test("late events from a cleared run do not contaminate subsequent launches", async () => {

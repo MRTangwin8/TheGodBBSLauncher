@@ -213,6 +213,10 @@ export default {
     filesFailed: "{n} 个文件下载失败：{reason}",
   },
   launch: {
+    oldSaves: {
+      move: "「{id}」以前的 {n} 个存档和设置放在另一个文件夹里。这个版本现在改用自己的文件夹，直接进游戏会看不到它们。\n{path}\n\n点「确定」搬过来再启动；点「取消」先不搬，下次启动还会问。",
+      shared: "「{id}」以前和别的版本共用存档，现在改用自己的文件夹，进游戏会看不到原来的 {n} 个存档。它们没有丢，还在这里：\n{path}\n\n需要的话，可以把里面的 saves 文件夹复制过来。点「确定」继续启动，以后不再提醒；点「取消」先不启动。",
+    },
     javaIssue: {
       tooOld: "这个版本需要 Java {required}，你指定的是 Java {actual}，很可能打不开。\n{path}\n\n点「确定」这次改用自动选择；点「取消」就用你指定的，以后不再提醒。",
       tooNew: "这个版本是按 Java {required} 做的，你指定的是 Java {actual}，很可能打不开。\n{path}\n\n点「确定」这次改用自动选择；点「取消」就用你指定的，以后不再提醒。",
@@ -1126,6 +1130,7 @@ export default {
     serversBusy: "游戏正在启动或运行，请先退出游戏再改服务器列表，以免改动被覆盖",
     serversChanged: "服务器列表已经变了（可能刚在游戏里改过），刷新一下再试",
     resource: {
+      dirChanged: "游戏目录已经换了，这次没有安装。请重新操作。",
       precheck: "前置模组下载失败，无法预检，请重试",
       pending: "整合包还有文件没下完，请先继续安装。",
       health: "模组体检中断，请重试。", exists: "文件「{name}」已经存在，请先处理重名文件。",
@@ -1180,6 +1185,8 @@ export default {
       filesFailed: "{n} 个文件补全失败，例如 {path}：{reason}",
       javaSpawn: "无法启动 Java（{java}）：{detail}",
       missingFile: "缺少文件 {path}，请先补全文件",
+      oldSavesShared: "这个文件夹还在和其他版本共用，不能自动搬运存档。",
+      oldSavesMove: "搬运存档和设置失败：{path}（{reason}）。没搬完的还在原处，已经搬过来的也没丢。",
     },
     java: {
       noRuntime: "Mojang 没有为 {platform} 提供 {component}，请手动安装 Java",
@@ -1196,7 +1203,6 @@ export default {
       busy: "实例正在使用中。请关闭游戏并等其他任务完成后重试，已下载的文件会保留。",
       download: "还差 {n} 个文件，例如 {path}：{reason}。已下载的文件会保留，重试即可。",
       space: "目标盘空间不足，复制玩家文件需要 {mb} MB 可用空间。",
-      disk: "无法确认目标盘的剩余空间，请检查游戏目录。",
       partial: "整合包还有 {n} 个文件没下好，例如 {path}：{reason}。已经下好的都保留着，去「版本管理」点「继续安装」接着下",
     },
     update: {

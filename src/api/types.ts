@@ -447,6 +447,8 @@ export interface LocalCompat {
 }
 
 export interface InstallPlan {
+  /** 计划是按哪个文件夹算的，安装时后端会核对 */
+  dir?: string;
   items: PlanItem[];
   alreadyInstalled: string[];
   unresolved: string[];
@@ -678,6 +680,7 @@ export interface Screenshot {
 
 export interface OptionsSource { id: string; keys: number; modified: number }
 export interface OptionsCopied { copied: number; skipped: number; common: number }
+export interface OldSaves { path: string; worlds: number; shared: boolean }
 
 /** 联机房间里的一个人；名字是对方自己填的，只当纯文本显示 */
 export interface MpProfile {

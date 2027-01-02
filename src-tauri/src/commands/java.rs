@@ -35,9 +35,13 @@ pub async fn java_check(state: State<'_, AppState>, version_id: String) -> Resul
     Ok(kind.map(|kind| JavaIssue { kind, required, actual: actual.map(|j| j.major), path }))
 }
 
+fn needs_scan(cache: Option<&[JavaInstall]>, force: bool) -> bool {
+    force || cache.is_none_or(|javas| javas.iter().any(|j| !j.path.is_file()))
+}
+
 pub async fn cached_javas(state: &AppState, force: bool) -> Vec<JavaInstall> {
     let mut cache = state.java_cache.lock().await;
-    if force || cache.is_none() {
+    if needs_scan(cache.as_deref(), force) {
         *cache = Some(java::scan(vec![state.runtime_dir()]).await);
     }
     cache.clone().unwrap_or_default()
@@ -95,4 +99,19 @@ pub fn total_memory_mb() -> u64 {
 pub async fn memory_info() -> Result<MemoryInfo> {
     let total_mb = total_memory_mb();
     Ok(MemoryInfo { total_mb, auto_mb: auto_memory_mb(total_mb) })
+}
+
+#[test]
+fn deleted_java_invalidates_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = ["java17", "java21"].map(|name| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, b"").unwrap();
+        JavaInstall { path, major: 21, version: "21".into(), arch: "x86_64".into(), vendor: None }
+    });
+    assert!(!needs_scan(Some(&cache), false));
+    assert!(needs_scan(Some(&cache), true));
+    assert!(needs_scan(None, false));
+    std::fs::remove_file(&cache[1].path).unwrap();
+    assert!(needs_scan(Some(&cache), false));
 }

@@ -186,6 +186,18 @@ pub struct InstallPlan {
     pub unknown_files: Vec<String>,
     #[serde(default)]
     pub dependencies_only: bool,
+    /// 按哪个文件夹算的：确认期间换了游戏目录，就不能照旧计划去改另一边的同名版本
+    #[serde(default)]
+    pub dir: String,
+}
+
+impl InstallPlan {
+    pub fn check_dir(&self, dir: &std::path::Path) -> Result<()> {
+        if !self.dir.is_empty() && self.dir != dir.to_string_lossy() {
+            return Err(Error::coded("resource.dirChanged", &[], "游戏目录已经换了，这次没有安装。请重新操作。"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,7 +357,7 @@ async fn plan_roots(api: &ResourceApi, target: &Target, roots: Vec<Root>, checke
         } else { HashSet::new() };
         (list, provided)
     };
-    let mut plan = InstallPlan::default();
+    let mut plan = InstallPlan { dir: target.dir.to_string_lossy().into_owned(), ..Default::default() };
     for source in [ResourceSource::Modrinth, ResourceSource::CurseForge] {
         cancel::check()?;
         let Some(roots) = groups.remove(&source) else { continue };
@@ -595,6 +607,21 @@ async fn fill_titles(api: &ResourceApi, source: ResourceSource, plan: &mut Insta
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn plan_keeps_the_checked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target { dir: tmp.path().join("mods"), kind: ResourceKind::Mod, game_version: None, loader: None };
+        let api = ResourceApi { client: reqwest::Client::new(), curseforge_key: None };
+        let plan = plan_roots(&api, &target, vec![], None, None).await.unwrap();
+        let mut json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["dir"], target.dir.to_string_lossy().as_ref());
+        plan.check_dir(&target.dir).unwrap();
+        let other = tmp.path().join("other/mods");
+        assert!(matches!(plan.check_dir(&other), Err(Error::Coded { key: "resource.dirChanged", .. })));
+        json.as_object_mut().unwrap().remove("dir");
+        serde_json::from_value::<InstallPlan>(json).unwrap().check_dir(&other).unwrap();
+    }
 
     #[tokio::test]
     async fn repair_ignores_inactive_providers() {
